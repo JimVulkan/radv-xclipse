@@ -389,6 +389,14 @@ _dev_icd = custom_target(
 
 devenv.append('VK_DRIVER_FILES', _dev_icd.full_path())
 
+if with_tests
+  test(
+    'radv_xclipse_taskmesh',
+    executable('radv_xclipse_taskmesh', 'tests/xclipse_taskmesh.c', include_directories : include_directories('.')),
+    suite : ['amd'],
+  )
+endif
+
 if with_radv_tests
   test(
     'radv_tests',
