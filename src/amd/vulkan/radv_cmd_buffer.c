@@ -22,6 +22,7 @@
 #include "ac_shader_util.h"
 #include "radv_cp_dma.h"
 #include "radv_cs.h"
+#include "radv_descriptor_mask.h"
 #include "radv_descriptor_update_template.h"
 #include "radv_dgc.h"
 #include "radv_event.h"
@@ -2313,7 +2314,8 @@ radv_descriptor_get_va(const struct radv_descriptor_state *descriptors_state, un
 
 static void
 radv_emit_descriptors_per_stage(const struct radv_device *device, struct radv_cmd_stream *cs,
-                                const struct radv_shader *shader, const struct radv_descriptor_state *descriptors_state)
+                                const struct radv_shader *shader, const struct radv_descriptor_state *descriptors_state,
+                                uint32_t set_mask)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const uint32_t indirect_descriptors_offset = radv_get_user_sgpr_loc(shader, AC_UD_INDIRECT_DESCRIPTORS);
@@ -2331,9 +2333,7 @@ radv_emit_descriptors_per_stage(const struct radv_device *device, struct radv_cm
    } else {
       const struct radv_userdata_locations *locs = &shader->info.user_sgprs_locs;
       const uint32_t sh_base = shader->info.user_data_0;
-      unsigned mask = locs->descriptor_sets_enabled;
-
-      mask &= descriptors_state->dirty & descriptors_state->valid;
+      unsigned mask = radv_descriptor_emit_mask(locs->descriptor_sets_enabled, descriptors_state->valid, set_mask);
 
       while (mask) {
          int start, count;
@@ -7199,15 +7199,16 @@ radv_flush_descriptors(struct radv_cmd_buffer *cmd_buffer, VkShaderStageFlags st
                                                     ? cmd_buffer->state.shaders[MESA_SHADER_COMPUTE]
                                                     : cmd_buffer->state.rt_prolog;
 
-      radv_emit_descriptors_per_stage(device, cs, compute_shader, descriptors_state);
+      radv_emit_descriptors_per_stage(device, cs, compute_shader, descriptors_state, descriptors_state->dirty);
    } else {
       radv_foreach_stage (stage, stages & ~VK_SHADER_STAGE_TASK_BIT_EXT) {
-         radv_emit_descriptors_per_stage(device, cs, cmd_buffer->state.shaders[stage], descriptors_state);
+         radv_emit_descriptors_per_stage(device, cs, cmd_buffer->state.shaders[stage], descriptors_state,
+                                         descriptors_state->dirty);
       }
 
       if (stages & VK_SHADER_STAGE_TASK_BIT_EXT) {
          radv_emit_descriptors_per_stage(device, cmd_buffer->gang.cs, cmd_buffer->state.shaders[MESA_SHADER_TASK],
-                                         descriptors_state);
+                                         descriptors_state, descriptors_state->dirty);
       }
    }
 
@@ -15547,8 +15548,11 @@ radv_xclipse_emit_task_state(struct radv_cmd_buffer *cmd_buffer)
 
    radv_emit_compute_shader(pdev, cs, task_shader, false);
 
+   /* The mesh/fragment flush has already consumed the graphics dirty bits. The emulated task
+    * runs as compute on this stream, with its own user SGPRs: re-emit its valid sets even if
+    * they are clean, without changing the graphics descriptor state. */
    if (descriptors_state->valid)
-      radv_emit_descriptors_per_stage(device, cs, task_shader, descriptors_state);
+      radv_emit_descriptors_per_stage(device, cs, task_shader, descriptors_state, descriptors_state->valid);
    radv_emit_descriptor_heaps_per_stage(device, cs, task_shader, descriptors_state, cmd_buffer->descriptor_heaps);
 
    if (descriptors_state->dynamic_offset_count) {
