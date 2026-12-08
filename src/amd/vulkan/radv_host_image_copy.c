@@ -123,6 +123,9 @@ radv_CopyMemoryToImageEXT(VkDevice _device, const VkCopyMemoryToImageInfo *pCopy
          return VK_ERROR_INITIALIZATION_FAILED;
    }
 
+   if (image->xclipse_fmt96)
+      radv_xclipse_fmt96_host_refresh(image);
+
    return VK_SUCCESS;
 }
 

@@ -250,6 +250,9 @@ struct NOP_ctx_gfx11 {
    /* VcmpxPermlaneHazard */
    bool has_Vcmpx = false;
 
+   /* RDNA2 VcmpxExecWARHazard (Xclipse, DeviceInfo::vcmpx_exec_war) */
+   bool has_nonVALU_exec_read = false;
+
    /* LdsDirectVMEMHazard */
    std::bitset<256> vgpr_used_by_vmem_load;
    std::bitset<256> vgpr_used_by_vmem_sample;
@@ -279,6 +282,7 @@ struct NOP_ctx_gfx11 {
    void join(const NOP_ctx_gfx11& other)
    {
       has_Vcmpx |= other.has_Vcmpx;
+      has_nonVALU_exec_read |= other.has_nonVALU_exec_read;
       vgpr_used_by_vmem_load |= other.vgpr_used_by_vmem_load;
       vgpr_used_by_vmem_sample |= other.vgpr_used_by_vmem_sample;
       vgpr_used_by_vmem_bvh |= other.vgpr_used_by_vmem_bvh;
@@ -300,7 +304,7 @@ struct NOP_ctx_gfx11 {
 
    bool operator==(const NOP_ctx_gfx11& other) const
    {
-      return has_Vcmpx == other.has_Vcmpx &&
+      return has_Vcmpx == other.has_Vcmpx && has_nonVALU_exec_read == other.has_nonVALU_exec_read &&
              vgpr_used_by_vmem_load == other.vgpr_used_by_vmem_load &&
              vgpr_used_by_vmem_sample == other.vgpr_used_by_vmem_sample &&
              vgpr_used_by_vmem_bvh == other.vgpr_used_by_vmem_bvh &&
@@ -1458,6 +1462,34 @@ handle_instruction_gfx11(State& state, NOP_ctx_gfx11& ctx, aco_ptr<Instruction>&
    else if (instr->isLDSDIR() && state.program->gfx_level >= GFX12)
       wait.vm_vsrc = instr->ldsdir().wait_vsrc ? 7 : 0;
 
+   /* VcmpxExecWARHazard (RDNA2; the Xclipse core is RDNA2 under the GFX11 encoding)
+    * A VALU writing exec after a non-VALU read it, as the CAS loop does (s_mov_b64 sN, exec to
+    * save the loop mask, then v_cmpx inside the loop), needs this wait in between. Same rule and
+    * same mitigation as handle_instruction_gfx10. Only an explicit s_waitcnt_depctr sa_sdst(0)
+    * clears it: the implicit waits parse_depctr_wait() gives VMEM are RDNA3 behaviour, and a CAS
+    * loop's v_cmpx right after its buffer_atomic_cmpswap went unprotected (f64mm f32 loop hang).
+    * Memory instructions read exec implicitly, as LLVM counts them.
+    */
+   if (state.program->dev.vcmpx_exec_war) {
+      const bool explicit_sa_sdst = instr->opcode == aco_opcode::s_waitcnt_depctr &&
+                                    !(instr->salu().imm & 0x1);
+      if (!instr->isVALU() && (instr->reads_exec() || instr->isVMEM() || instr->isFlatLike() ||
+                               instr->isDS())) {
+         ctx.has_nonVALU_exec_read = true;
+      } else if (instr->isVALU() && ctx.has_nonVALU_exec_read) {
+         if (instr->writes_exec()) {
+            ctx.has_nonVALU_exec_read = false;
+            bld.sopp(aco_opcode::s_waitcnt_depctr, 0xfffe);
+            wait.sa_sdst = 0;
+         } else if (instr_writes_sgpr(instr)) {
+            /* Any VALU instruction that writes an SGPR mitigates the problem */
+            ctx.has_nonVALU_exec_read = false;
+         }
+      } else if (explicit_sa_sdst) {
+         ctx.has_nonVALU_exec_read = false;
+      }
+   }
+
    if (instr->isLDSDIR()) {
       unsigned count = handle_lds_direct_valu_hazard(state, instr);
       LDSDIR_instruction* ldsdir = &instr->ldsdir();
@@ -1471,7 +1503,8 @@ handle_instruction_gfx11(State& state, NOP_ctx_gfx11& ctx, aco_ptr<Instruction>&
     * VALU reads VGPR written by transcendental instruction without 6+ VALU or 2+ transcendental
     * in-between.
     */
-   if (state.program->gfx_level < GFX11_5 && wait.va_vdst > 0 && instr->isVALU()) {
+   if (state.program->gfx_level < GFX11_5 && !state.program->dev.no_trans_use_hazard &&
+       wait.va_vdst > 0 && instr->isVALU()) {
       uint8_t num_valu = 15;
       uint8_t num_trans = 15;
       for (Operand& op : instr->operands) {

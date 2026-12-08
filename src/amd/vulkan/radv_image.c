@@ -16,6 +16,7 @@
 #endif
 #include "tools/radv_debug.h"
 #include "tools/radv_rmv.h"
+#include "util/simple_mtx.h"
 #include "util/u_atomic.h"
 #include "ac_drm_fourcc.h"
 #include "ac_formats.h"
@@ -53,6 +54,10 @@ radv_choose_tiling(struct radv_device *device, const struct radv_image *image, V
       return RADEON_SURF_MODE_LINEAR_ALIGNED;
 
    if (image->vk.usage & VK_IMAGE_USAGE_2_VIDEO_ENCODE_QUANTIZATION_DELTA_MAP_BIT_KHR)
+      return RADEON_SURF_MODE_LINEAR_ALIGNED;
+
+   /* The texture unit reads the 422 (GB_GR/BG_RG) formats from linear surfaces only, as in RadeonSI. */
+   if (vk_format_description(format)->layout == UTIL_FORMAT_LAYOUT_SUBSAMPLED)
       return RADEON_SURF_MODE_LINEAR_ALIGNED;
 
    /* MSAA resources must be 2D tiled. */
@@ -330,6 +335,10 @@ radv_use_dcc_for_image_early(struct radv_device *device, struct radv_image *imag
    if (pdev->drirc.debug.disable_dcc_stores && (image->vk.usage & VK_IMAGE_USAGE_2_STORAGE_BIT_KHR))
       return dcc_no("dcc_stores_disabled");
 
+   /* Xclipse: no MSAA DCC even with FMASK (RADV_XCLIPSE_FMASK); the 960 vendor sets none. */
+   if (image->vk.samples > 1 && pdev->info.gfx11_shader_core)
+      return dcc_no("xclipse_msaa");
+
    /* DCC MSAA can't work on GFX10.3 and earlier without FMASK. (Xclipse 920 disables FMASK, and its
     * CB hangs on GFX10.3-style MSAA DCC anyway.) */
    if (image->vk.samples > 1 && pdev->info.gfx_level < GFX11 && !pdev->use_fmask)
@@ -374,6 +383,10 @@ radv_use_fmask_for_image(const struct radv_device *device, const struct radv_ima
       /* On GFX9, FMASK can be interleaved with layers and this isn't properly supported. */
       return false;
    }
+
+   /* Xclipse has FMASK formats for 2 and 4 samples only, and exposes 4 samples at most. */
+   if (pdev->info.gfx11_shader_core && image->vk.samples > 4)
+      return false;
 
    return pdev->use_fmask && image->vk.samples > 1 && (image->vk.usage & VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR);
 }
@@ -665,6 +678,10 @@ radv_get_surface_flags(struct radv_device *device, struct radv_image *image, uns
          flags |= RADEON_SURF_VIEW_3D_AS_2D_ARRAY;
       }
 
+      /* Xclipse samples 2D views of a 3D image as 2D array layers (radv_make_texture_descriptor). */
+      if ((image->vk.create_flags & VK_IMAGE_CREATE_2_2D_VIEW_COMPATIBLE_BIT_EXT) && pdev->info.gfx11_shader_core)
+         flags |= RADEON_SURF_VIEW_3D_AS_2D_ARRAY;
+
       if ((image->vk.usage & VK_IMAGE_USAGE_2_STORAGE_BIT_KHR) &&
           pdev->drirc.performance.prefer_2d_swizzle_for_3d_storage) {
          /* Some applications perform much better with a 2D swizzle mode for 3D storage images. */
@@ -759,6 +776,26 @@ radv_get_surface_flags(struct radv_device *device, struct radv_image *image, uns
          flags |= RADEON_SURF_PREFER_4K_ALIGNMENT;
       if (alignment->maximumRequestedAlignment <= 64 * 1024)
          flags |= RADEON_SURF_PREFER_64K_ALIGNMENT;
+   }
+
+   /* 4 KiB swizzle blocks for single-sample 2D colour images that are never rendered to, as the 540's
+    * vendor driver picks (4KB_R_X where RADV picks 64KB_R_X). On by default on the 530, where perfax
+    * 8x anisotropic filtering takes 12-14% less time on 1024 and 2048 textures, image load/store 2-7%
+    * less and nothing is slower. RADV_XCLIPSE_TEX4K=0/1 overrides it. Images whose layout another
+    * allocator or the sparse page size dictates keep the default. */
+   if (pdev->info.xclipse_model != AC_XCLIPSE_NONE && !vk_format_is_depth_or_stencil(image_format) &&
+       image->vk.samples == 1 && image->vk.image_type == VK_IMAGE_TYPE_2D &&
+       image->vk.tiling == VK_IMAGE_TILING_OPTIMAL && !image->vk.external_handle_types &&
+       vk_format_get_plane_count(image->vk.format) == 1 &&
+       !(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
+       !(image->vk.usage & VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR)) {
+      static int tex4k = -1;
+      if (tex4k < 0) {
+         const char *e = getenv("RADV_XCLIPSE_TEX4K");
+         tex4k = e && e[0] ? e[0] == '1' : pdev->info.xclipse_model == AC_XCLIPSE_530;
+      }
+      if (tex4k)
+         flags |= RADEON_SURF_PREFER_4K_ALIGNMENT;
    }
 
    if (image->vk.usage & VK_IMAGE_USAGE_2_HOST_TRANSFER_BIT_KHR)
@@ -1471,6 +1508,12 @@ radv_destroy_image(struct radv_device *device, const VkAllocationCallbacks *pAll
       image->xclipse_bc6h_alt = NULL;
    }
 
+   if (image->xclipse_fmt96) {
+      radv_destroy_image(device, NULL, image->xclipse_fmt96);
+      radv_free_memory(device, NULL, radv_device_memory_from_handle(image->xclipse_fmt96_mem));
+      image->xclipse_fmt96 = NULL;
+   }
+
 #if DETECT_OS_ANDROID
    /* Bind-time ANB memory is allocated with the device allocator because
     * vkBindImageMemory2() has no allocation callbacks. Create-time ANB is
@@ -1931,6 +1974,8 @@ radv_image_is_renderable(const struct radv_physical_device *pdev, const struct r
 
 static void radv_xclipse_bc6h_alt_create(struct radv_device *device, struct radv_image *image,
                                          const VkImageCreateInfo *info);
+static void radv_xclipse_fmt96_create(struct radv_device *device, struct radv_image *image,
+                                      const VkImageCreateInfo *info);
 
 VKAPI_ATTR VkResult VKAPI_CALL
 radv_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo, const VkAllocationCallbacks *pAllocator,
@@ -1960,9 +2005,70 @@ radv_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo, const V
                                           .prime_blit_src = prime_blit_src,
                                        },
                                        pAllocator, pImage, false);
-   if (result == VK_SUCCESS)
+   if (result == VK_SUCCESS) {
       radv_xclipse_bc6h_alt_create(device, radv_image_from_handle(*pImage), pCreateInfo);
+      radv_xclipse_fmt96_create(device, radv_image_from_handle(*pImage), pCreateInfo);
+   }
+#ifdef __ANDROID__
+   if (result == VK_SUCCESS && ac_xclipse_log_level() >= 1 &&
+       radv_bc_emulation_format(pCreateInfo->format) != VK_FORMAT_UNDEFINED) {
+      const struct radv_image *img = radv_image_from_handle(*pImage);
+      const VkImageFormatListCreateInfo *list = vk_find_struct_const(pCreateInfo->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+      char fl[96] = "";
+      uint64_t key = 0x1000000000000000ull ^ ((uint64_t)pCreateInfo->format << 40) ^
+                     ((uint64_t)pCreateInfo->imageType << 36) ^ ((uint64_t)pCreateInfo->flags << 16) ^
+                     (uint64_t)pCreateInfo->usage ^ ((uint64_t)(pCreateInfo->mipLevels > 1) << 35);
+      for (uint32_t i = 0; list && i < list->viewFormatCount && strlen(fl) < sizeof(fl) - 8; i++) {
+         snprintf(fl + strlen(fl), sizeof(fl) - strlen(fl), "%s%u", i ? "," : "", list->pViewFormats[i]);
+         key = key * 31 + list->pViewFormats[i];
+      }
+      radv_xclipse_bc_census(key, "[BCC] create fmt %u type %u %ux%ux%u mips %u layers %u flags 0x%x usage 0x%x "
+                             "list %s[%s] alt %u alias %u size %llu",
+                             pCreateInfo->format, pCreateInfo->imageType, pCreateInfo->extent.width,
+                             pCreateInfo->extent.height, pCreateInfo->extent.depth, pCreateInfo->mipLevels,
+                             pCreateInfo->arrayLayers, pCreateInfo->flags, pCreateInfo->usage, list ? "" : "none",
+                             fl, img->xclipse_bc6h_alt ? img->xclipse_bc6h_alt_format : 0, img->xclipse_bc_alias,
+                             (unsigned long long)img->size);
+   }
+#endif
    return result;
+}
+
+/* Dedupe by key in a small open-addressed table; a full table just stops logging new keys. */
+void
+radv_xclipse_bc_census(uint64_t key, const char *fmt, ...)
+{
+#ifdef __ANDROID__
+   if (ac_xclipse_log_level() < 1)
+      return;
+   static uint64_t seen[512];
+   static simple_mtx_t mtx = SIMPLE_MTX_INITIALIZER;
+   if (!key)
+      key = 1;
+   simple_mtx_lock(&mtx);
+   bool fresh = false;
+   for (unsigned i = 0, h = (unsigned)(key ^ (key >> 29)) & 511; i < 512; i++, h = (h + 1) & 511) {
+      if (seen[h] == key)
+         break;
+      if (!seen[h]) {
+         seen[h] = key;
+         fresh = true;
+         break;
+      }
+   }
+   simple_mtx_unlock(&mtx);
+   if (!fresh)
+      return;
+   char line[384];
+   va_list ap;
+   va_start(ap, fmt);
+   vsnprintf(line, sizeof(line), fmt, ap);
+   va_end(ap);
+   __android_log_print(ANDROID_LOG_INFO, "RADV_BCC", "%s", line);
+#else
+   (void)key;
+   (void)fmt;
+#endif
 }
 
 /* See radv_image::xclipse_bc6h_alt. Best effort: without the hidden image, views in the other BC6H
@@ -2035,6 +2141,93 @@ radv_xclipse_bc6h_alt_create(struct radv_device *device, struct radv_image *imag
    image->xclipse_bc6h_alt = alt;
    image->xclipse_bc6h_alt_mem = mem;
    image->xclipse_bc6h_alt_format = other;
+}
+
+/* See radv_image::xclipse_fmt96. Without the hidden image, sampling reads zero as before. */
+static void
+radv_xclipse_fmt96_create(struct radv_device *device, struct radv_image *image, const VkImageCreateInfo *info)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   const VkFormat format = radv_xclipse_fmt96_format(info->format);
+   if (!pdev->info.gfx11_shader_core || format == VK_FORMAT_UNDEFINED || info->tiling != VK_IMAGE_TILING_LINEAR ||
+       !(image->vk.usage & (VK_IMAGE_USAGE_2_SAMPLED_BIT_KHR | VK_IMAGE_USAGE_2_INPUT_ATTACHMENT_BIT_KHR)) ||
+       info->imageType == VK_IMAGE_TYPE_3D || info->mipLevels != 1 || info->arrayLayers != 1)
+      return;
+
+   const VkImageCreateInfo shadow_info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = info->imageType,
+      .format = format,
+      .extent = info->extent,
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_LINEAR,
+      .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+   };
+   const VkDevice _device = radv_device_to_handle(device);
+   VkImage shadow_h;
+   if (radv_image_create(_device, &(struct radv_image_create_info){.vk_info = &shadow_info, .no_metadata_planes = true},
+                         NULL, &shadow_h, true) != VK_SUCCESS)
+      return;
+   struct radv_image *shadow = radv_image_from_handle(shadow_h);
+
+   /* Host visible, so host image copies can refresh it on the CPU. */
+   const VkMemoryPropertyFlags want[] = {
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+   };
+   uint32_t type = UINT32_MAX;
+   for (uint32_t w = 0; w < ARRAY_SIZE(want) && type == UINT32_MAX; w++)
+      for (uint32_t i = 0; i < pdev->memory_properties.memoryTypeCount && type == UINT32_MAX; i++)
+         if ((pdev->memory_properties.memoryTypes[i].propertyFlags & want[w]) == want[w])
+            type = i;
+   VkDeviceMemory mem = VK_NULL_HANDLE;
+   if (type == UINT32_MAX ||
+       radv_alloc_memory(device,
+                         &(VkMemoryAllocateInfo){.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                                                 .allocationSize = align64(shadow->size, shadow->alignment),
+                                                 .memoryTypeIndex = type},
+                         NULL, &mem, true) != VK_SUCCESS) {
+      radv_destroy_image(device, NULL, shadow);
+      return;
+   }
+   if (radv_BindImageMemory2(_device, 1,
+                             &(VkBindImageMemoryInfo){.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO,
+                                                      .image = shadow_h,
+                                                      .memory = mem}) != VK_SUCCESS) {
+      radv_free_memory(device, NULL, radv_device_memory_from_handle(mem));
+      radv_destroy_image(device, NULL, shadow);
+      return;
+   }
+   image->xclipse_fmt96 = shadow;
+   image->xclipse_fmt96_mem = mem;
+}
+
+void
+radv_xclipse_fmt96_host_refresh(struct radv_image *image)
+{
+   struct radv_image *shadow = image->xclipse_fmt96;
+   const uint8_t *src = image->bindings[0].host_ptr;
+   uint8_t *dst = shadow ? shadow->bindings[0].host_ptr : NULL;
+   if (!src || !dst)
+      return;
+   src += image->planes[0].surface.u.gfx9.surf_offset;
+   dst += shadow->planes[0].surface.u.gfx9.surf_offset;
+   const uint32_t src_pitch = radv_xclipse_linear_row_pitch(image);
+   const uint32_t dst_pitch = radv_xclipse_linear_row_pitch(shadow);
+   const uint32_t alpha = radv_xclipse_fmt96_alpha(image->vk.format);
+   for (uint32_t y = 0; y < image->vk.extent.height; y++) {
+      const uint32_t *s = (const uint32_t *)(src + (uint64_t)y * src_pitch);
+      uint32_t *d = (uint32_t *)(dst + (uint64_t)y * dst_pitch);
+      for (uint32_t x = 0; x < image->vk.extent.width; x++) {
+         d[4 * x + 0] = s[3 * x + 0];
+         d[4 * x + 1] = s[3 * x + 1];
+         d[4 * x + 2] = s[3 * x + 2];
+         d[4 * x + 3] = alpha;
+      }
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL

@@ -176,6 +176,13 @@ radv_cmd_set_depth_bias(struct radv_cmd_buffer *cmd_buffer, const struct radv_cm
 {
    struct radv_cmd_state *state = &cmd_buffer->state;
 
+   /* Same values: the registers already hold them (or are dirty already). */
+   if (state->dynamic.vk.rs.depth_bias.constant_factor == info->constant_factor &&
+       state->dynamic.vk.rs.depth_bias.clamp == info->clamp &&
+       state->dynamic.vk.rs.depth_bias.slope_factor == info->slope_factor &&
+       state->dynamic.vk.rs.depth_bias.representation == info->representation)
+      return;
+
    state->dynamic.vk.rs.depth_bias.constant_factor = info->constant_factor;
    state->dynamic.vk.rs.depth_bias.clamp = info->clamp;
    state->dynamic.vk.rs.depth_bias.slope_factor = info->slope_factor;
@@ -533,6 +540,9 @@ radv_cmd_set_blend_constants(struct radv_cmd_buffer *cmd_buffer, const float ble
 {
    struct radv_cmd_state *state = &cmd_buffer->state;
 
+   if (!memcmp(state->dynamic.vk.cb.blend_constants, blend_constants, sizeof(float) * 4))
+      return;
+
    memcpy(state->dynamic.vk.cb.blend_constants, blend_constants, sizeof(float) * 4);
 
    state->dirty_dynamic |= RADV_DYNAMIC_BLEND_CONSTANTS;
@@ -660,6 +670,10 @@ radv_cmd_set_viewport(struct radv_cmd_buffer *cmd_buffer, uint32_t first, uint32
 {
    struct radv_cmd_state *state = &cmd_buffer->state;
 
+   if (!memcmp(state->dynamic.vk.vp.viewports + first, viewports, count * sizeof(*viewports)) &&
+       !memcmp(state->dynamic.vp_xform + first, vp_xform, count * sizeof(*vp_xform)))
+      return;
+
    memcpy(state->dynamic.vk.vp.viewports + first, viewports, count * sizeof(*viewports));
    memcpy(state->dynamic.vp_xform + first, vp_xform, count * sizeof(*vp_xform));
 
@@ -681,6 +695,9 @@ ALWAYS_INLINE static void
 radv_cmd_set_scissor(struct radv_cmd_buffer *cmd_buffer, uint32_t first, uint32_t count, const VkRect2D *scissors)
 {
    struct radv_cmd_state *state = &cmd_buffer->state;
+
+   if (!memcmp(state->dynamic.vk.vp.scissors + first, scissors, count * sizeof(*scissors)))
+      return;
 
    memcpy(state->dynamic.vk.vp.scissors + first, scissors, count * sizeof(*scissors));
 
@@ -1483,6 +1500,7 @@ radv_reset_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer, UNUSED VkCommandB
    radv_rra_accel_struct_buffers_unref(device, cmd_buffer->accel_struct_buffers);
 
    cmd_buffer->push_constant_stages = 0;
+   cmd_buffer->push_constant_clean_stages = 0;
    cmd_buffer->gang.flush_bits = 0;
    cmd_buffer->gang.sem.leader_value = 0;
    cmd_buffer->gang.sem.emitted_leader_value = 0;
@@ -2312,8 +2330,9 @@ radv_descriptor_get_va(const struct radv_descriptor_state *descriptors_state, un
 }
 
 static void
-radv_emit_descriptors_per_stage(const struct radv_device *device, struct radv_cmd_stream *cs,
-                                const struct radv_shader *shader, const struct radv_descriptor_state *descriptors_state)
+radv_emit_descriptors_per_stage_mask(const struct radv_device *device, struct radv_cmd_stream *cs,
+                                     const struct radv_shader *shader,
+                                     const struct radv_descriptor_state *descriptors_state, unsigned set_mask)
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const uint32_t indirect_descriptors_offset = radv_get_user_sgpr_loc(shader, AC_UD_INDIRECT_DESCRIPTORS);
@@ -2333,7 +2352,7 @@ radv_emit_descriptors_per_stage(const struct radv_device *device, struct radv_cm
       const uint32_t sh_base = shader->info.user_data_0;
       unsigned mask = locs->descriptor_sets_enabled;
 
-      mask &= descriptors_state->dirty & descriptors_state->valid;
+      mask &= set_mask;
 
       while (mask) {
          int start, count;
@@ -2362,6 +2381,14 @@ radv_emit_descriptors_per_stage(const struct radv_device *device, struct radv_cm
          radeon_end();
       }
    }
+}
+
+static void
+radv_emit_descriptors_per_stage(const struct radv_device *device, struct radv_cmd_stream *cs,
+                                const struct radv_shader *shader, const struct radv_descriptor_state *descriptors_state)
+{
+   radv_emit_descriptors_per_stage_mask(device, cs, shader, descriptors_state,
+                                        descriptors_state->dirty & descriptors_state->valid);
 }
 
 static unsigned
@@ -3079,8 +3106,10 @@ radv_get_binning_state(struct radv_cmd_buffer *cmd_buffer)
       /* Xclipse: bin size and states as the vendor programs them on this chip. */
       const struct ac_xclipse_pbb *xpbb = ac_xclipse_pbb(&pdev->info);
       if (xpbb) {
-         if (xpbb->bin_size)
-            bin_size.width = bin_size.height = xpbb->bin_size;
+         if (xpbb->bin_size) {
+            bin_size.width = xpbb->bin_size;
+            bin_size.height = xpbb->bin_size_y ? xpbb->bin_size_y : xpbb->bin_size;
+         }
          context_states = xpbb->context_states;
          persistent_states = xpbb->persistent_states;
       }
@@ -3179,7 +3208,13 @@ radv_emit_compute_prefetch(struct radv_cmd_buffer *cmd_buffer)
    if (!mask)
       return;
 
-   radv_emit_shader_prefetch(cmd_buffer, cmd_buffer->state.shaders[MESA_SHADER_COMPUTE]);
+   /* Meta copies rebind the same shader around every user pipeline; a second prefetch of code
+    * already pulled into L2 by this command buffer only costs a CP DMA (~0.08 us on the 920). */
+   const struct radv_shader *cs_shader = cmd_buffer->state.shaders[MESA_SHADER_COMPUTE];
+   if (cs_shader != state->prefetched_cs) {
+      radv_emit_shader_prefetch(cmd_buffer, cmd_buffer->state.shaders[MESA_SHADER_COMPUTE]);
+      state->prefetched_cs = cs_shader;
+   }
 
    state->prefetch_L2_mask &= ~mask;
 }
@@ -3503,6 +3538,25 @@ radv_xclipse_ngg_reuse_depth(void)
       cached = n;
       RADV_LOGI("[XCLIPSE] ngg_reuse_depth = %d%s", cached,
                 cached < 0 ? " (upstream: register never written)" : "");
+   }
+   return cached;
+}
+
+/* A/B knob: RADV_XCLIPSE_RBCLEAN=0 or debug.radv_xclipse_rbclean=0 keeps every CB/DB flush. */
+static bool
+radv_xclipse_rbclean_off(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *e = getenv("RADV_XCLIPSE_RBCLEAN");
+      int off = e && e[0] == '0';
+#if DETECT_OS_ANDROID
+      if (!(e && e[0])) {
+         char v[PROP_VALUE_MAX] = {0};
+         off = __system_property_get("debug.radv_xclipse_rbclean", v) > 0 && v[0] == '0';
+      }
+#endif
+      cached = off;
    }
    return cached;
 }
@@ -4491,11 +4545,21 @@ radv_emit_graphics_shaders(struct radv_cmd_buffer *cmd_buffer)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
+   const struct radv_shader *vs = cmd_buffer->state.shaders[MESA_SHADER_VERTEX];
+
+   /* Pipelines that differ only in state share a VS. Its NGG registers are still programmed when the
+    * previous emit used the same shader; any other geometry stage or a legacy VS clears the match.
+    */
+   const bool ngg_vs_only = vs && vs->info.is_ngg && !vs->info.vs.has_prolog &&
+                            !vs->info.merged_shader_compiled_separately &&
+                            !(cmd_buffer->state.active_stages & RADV_GRAPHICS_STAGE_BITS &
+                              ~(VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT));
 
    radv_foreach_stage (s, cmd_buffer->state.active_stages & RADV_GRAPHICS_STAGE_BITS) {
       switch (s) {
       case MESA_SHADER_VERTEX:
-         radv_emit_vertex_shader(cmd_buffer);
+         if (!ngg_vs_only || cmd_buffer->state.emitted_ngg_vs != vs)
+            radv_emit_vertex_shader(cmd_buffer);
          break;
       case MESA_SHADER_TESS_CTRL:
          radv_emit_tess_ctrl_shader(cmd_buffer);
@@ -4522,6 +4586,8 @@ radv_emit_graphics_shaders(struct radv_cmd_buffer *cmd_buffer)
          UNREACHABLE("invalid bind stage");
       }
    }
+
+   cmd_buffer->state.emitted_ngg_vs = ngg_vs_only ? vs : NULL;
 
    if (pdev->info.gfx_level >= GFX12) {
       const struct radv_shader *ps = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
@@ -4898,6 +4964,9 @@ radv_emit_fsr_state(struct radv_cmd_buffer *cmd_buffer)
                            d->vk.fsr.combiner_ops[0] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR &&
                            d->vk.fsr.combiner_ops[1] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
 
+   /* The registers below replace any rate radv_emit_xclipse_vrs forced. */
+   cmd_buffer->state.xclipse_vrs = 0;
+
    if (api_vrs_disabled && cmd_buffer->state.force_vrs_per_vertex && ps && !ps->info.ps.disallow_force_vrs_per_vertex) {
       assert(device->force_vrs_enabled);
 
@@ -5192,6 +5261,10 @@ radv_gfx6_emit_fb_color_state(struct radv_cmd_buffer *cmd_buffer, int index, con
 
    radeon_begin(cmd_buffer->cs);
 
+   /* Xclipse MSAA: no CMASK fast-clear state in the CB, as the vendor (FAST_CLEAR = 0). */
+   if (pdev->info.gfx11_shader_core && image->vk.samples > 1)
+      cb_color_info &= C_028C70_FAST_CLEAR;
+
    if (ac_titan_regmap_level >= 9) {
       /* TITAN's per-MRT block is 9 dwords, not 15, and CB_COLORi_INFO lives elsewhere, so this
        * cannot be a run. Written individually through the map. CB_COLORi_ATTRIB carries the
@@ -5202,6 +5275,17 @@ radv_gfx6_emit_fb_color_state(struct radv_cmd_buffer *cmd_buffer, int index, con
       radeon_set_context_reg(R_028C74_CB_COLOR0_ATTRIB + index * 0x3c, cb->ac.cb_color_attrib);
       radeon_set_context_reg(R_028EC0_CB_COLOR0_ATTRIB2 + index * 4, cb->ac.cb_color_attrib2);
       radeon_set_context_reg(R_028EE0_CB_COLOR0_ATTRIB3 + index * 4, cb->ac.cb_color_attrib3);
+
+      /* FMASK + CMASK (RADV_XCLIPSE_FMASK): bases through the map (TITAN 0x31c/0x31d, where the
+       * 960 vendor writes them), high halves at GFX10_3's offsets like CB_COLOR0_BASE_EXT. */
+      if (radv_image_has_fmask(image)) {
+         radeon_set_context_reg(R_028C7C_CB_COLOR0_CMASK + index * 0x3c, cb->ac.cb_color_cmask);
+         radeon_set_context_reg(R_028C84_CB_COLOR0_FMASK + index * 0x3c, cb->ac.cb_color_fmask);
+         radeon_set_context_reg(R_028E60_CB_COLOR0_CMASK_BASE_EXT + index * 4,
+                                S_028E60_BASE_256B(cb->ac.cb_color_cmask >> 32));
+         radeon_set_context_reg(R_028E80_CB_COLOR0_FMASK_BASE_EXT + index * 4,
+                                S_028E80_BASE_256B(cb->ac.cb_color_fmask >> 32));
+      }
 
       /* DCC (RADV_XCLIPSE_DCC): control and metadata address, through the map like the rest. */
       if (pdev->xclipse_dcc) {
@@ -7218,10 +7302,9 @@ radv_flush_descriptors(struct radv_cmd_buffer *cmd_buffer, VkShaderStageFlags st
 }
 
 static void
-radv_emit_descriptor_heaps_per_stage(const struct radv_device *device, struct radv_cmd_stream *cs,
-                                     const struct radv_shader *shader,
-                                     const struct radv_descriptor_state *descriptors_state,
-                                     uint64_t descriptor_heaps[RADV_MAX_HEAPS])
+radv_emit_descriptor_heaps_per_stage_mask(const struct radv_device *device, struct radv_cmd_stream *cs,
+                                          const struct radv_shader *shader, unsigned heap_mask,
+                                          uint64_t descriptor_heaps[RADV_MAX_HEAPS])
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
 
@@ -7229,7 +7312,7 @@ radv_emit_descriptor_heaps_per_stage(const struct radv_device *device, struct ra
    const uint32_t sh_base = shader->info.user_data_0;
    unsigned mask = locs->descriptor_heaps_enabled;
 
-   mask &= descriptors_state->dirty_heaps & descriptors_state->valid_heaps;
+   mask &= heap_mask;
 
    while (mask) {
       int start, count;
@@ -7257,6 +7340,17 @@ radv_emit_descriptor_heaps_per_stage(const struct radv_device *device, struct ra
       }
       radeon_end();
    }
+}
+
+static void
+radv_emit_descriptor_heaps_per_stage(const struct radv_device *device, struct radv_cmd_stream *cs,
+                                     const struct radv_shader *shader,
+                                     const struct radv_descriptor_state *descriptors_state,
+                                     uint64_t descriptor_heaps[RADV_MAX_HEAPS])
+{
+   radv_emit_descriptor_heaps_per_stage_mask(device, cs, shader,
+                                             descriptors_state->dirty_heaps & descriptors_state->valid_heaps,
+                                             descriptor_heaps);
 }
 
 ALWAYS_INLINE static void
@@ -7407,6 +7501,7 @@ radv_flush_constants(struct radv_cmd_buffer *cmd_buffer, VkShaderStageFlags stag
    }
 
    cmd_buffer->push_constant_stages &= ~stages;
+   cmd_buffer->push_constant_clean_stages |= stages;
 }
 
 static void
@@ -8125,10 +8220,131 @@ radv_is_primitive_restart_enabled(struct radv_cmd_buffer *cmd_buffer, bool index
    return (indexed_draw || pdev->info.gfx_level >= GFX11) && d->vk.ia.primitive_restart_enable;
 }
 
+/* Xclipse: ZPP (PA_SC_BINNER_CNTL_2 bit 11, the binner's depth pre-pass) per draw.
+ * ZPP is on for direct draws of at most n vertices (radv_xclipse_zpp_kinds adds others); n is the chip
+ * row's pbb.zpp_max unless RADV_XCLIPSE_ZPP=<n> / debug.radv_xclipse_zpp <n> says otherwise (0 = off,
+ * CNTL_2 as the preamble writes it). The vendor driver sets ZPP for every draw: on the 950 that halves
+ * perfax zpass and doubles perfax geom (dense meshes), for both drivers; per draw keeps the first
+ * without the second. Not with RADV_XCLIPSE_PBB_CNTL2, which sets CNTL_2 by hand. Read once per
+ * process (one GPU). */
+static unsigned
+radv_xclipse_zpp_max(const struct radv_physical_device *pdev)
+{
+   static int v = -1;
+   if (unlikely(v < 0)) {
+      const struct ac_xclipse_pbb *pbb = ac_xclipse_pbb(&pdev->info);
+      const char *e = getenv("RADV_XCLIPSE_ZPP");
+      int n = e && e[0] ? atoi(e) : -1;
+#if DETECT_OS_ANDROID
+      char p[PROP_VALUE_MAX] = {0};
+      if (n < 0 && __system_property_get("debug.radv_xclipse_zpp", p) > 0 && p[0])
+         n = atoi(p);
+#endif
+      if (n < 0)
+         n = pbb ? pbb->zpp_max : 0;
+      const char *c2 = getenv("RADV_XCLIPSE_PBB_CNTL2");
+      v = pbb && n > 0 && !(c2 && c2[0]) ? n : 0;
+   }
+   return v;
+}
+
+#define RADV_XCLIPSE_ZPP_INSTANCED (1u << 0)
+#define RADV_XCLIPSE_ZPP_INDIRECT  (1u << 1)
+
+/* The draws ZPP also covers. On the 530 instanced draws count all their vertices against zpp_max: a
+ * G-buffer of two occluding instanced layers takes 0.44 ms instead of 0.77; on the 920 0.25 instead of
+ * 0.29-0.33 (RADV_XCLIPSE_ZPP_INSTANCED=0/1 overrides the model default). The size of an indirect
+ * draw is unknown when it is recorded and ZPP costs dense meshes up to 55%, so indirect draws stay off
+ * unless RADV_XCLIPSE_ZPP_INDIRECT=1 / debug.radv_xclipse_zpp_indirect 1 asks for them, except on the 530,
+ * whose vendor driver runs ZPP on every draw: there perfgame gbuf_ind takes 0.45 ms instead of 0.77
+ * (vendor 0.44), A55 2026-12-05; =0 turns it off. */
+static unsigned
+radv_xclipse_zpp_kinds(const struct radv_physical_device *pdev)
+{
+   static int v = -1;
+   if (unlikely(v < 0)) {
+      const char *e = getenv("RADV_XCLIPSE_ZPP_INDIRECT");
+      bool indirect = e && e[0] ? e[0] == '1' : pdev->info.xclipse_model == AC_XCLIPSE_530;
+#if DETECT_OS_ANDROID
+      char p[PROP_VALUE_MAX] = {0};
+      if (!(e && e[0]) && __system_property_get("debug.radv_xclipse_zpp_indirect", p) > 0)
+         indirect = p[0] == '1';
+#endif
+      const char *ie = getenv("RADV_XCLIPSE_ZPP_INSTANCED");
+      bool inst = pdev->info.xclipse_model == AC_XCLIPSE_530 || pdev->info.xclipse_model == AC_XCLIPSE_920;
+      if (ie && ie[0])
+         inst = ie[0] == '1';
+      v = (inst ? RADV_XCLIPSE_ZPP_INSTANCED : 0) | (indirect ? RADV_XCLIPSE_ZPP_INDIRECT : 0);
+   }
+   return v;
+}
+
+/* Xclipse: forced VRS is off by default; RADV_XCLIPSE_VRS=2x1|2x2|off / debug.radv_xclipse_vrs makes
+ * depth-tested 3D draws shade at that rate. An expensive depth-tested shader takes 28% (960) to 66%
+ * (550) less time at 2x2, and cheap passes stay within a few percent. 1x2 is refused: it loses the ZPP win
+ * on a G-buffer (0.45 to 0.76 ms on the 530). RADV_FORCE_VRS does nothing on the 530, so this programs
+ * the per-draw rate, the path the API uses. Read once per process (one GPU). */
+static unsigned
+radv_xclipse_vrs_rate(const struct radv_physical_device *pdev)
+{
+   static int v = -1;
+   if (unlikely(v < 0)) {
+      const char *e = getenv("RADV_XCLIPSE_VRS");
+#if DETECT_OS_ANDROID
+      char p[PROP_VALUE_MAX] = {0};
+      if (!(e && e[0]) && __system_property_get("debug.radv_xclipse_vrs", p) > 0)
+         e = p;
+#endif
+      const unsigned model = pdev->info.xclipse_model;
+      v = 0;
+      if (model != AC_XCLIPSE_NONE && e && e[0])
+         v = e[0] == '2' && e[1] == 'x' ? (e[2] == '2' ? 3 : e[2] == '1' ? 1 : 0) : 0;
+   }
+   return v;
+}
+
+/* UI and post-processing have no depth test, and shaders that discard or read the pixel position are
+ * left alone, so text, alpha-tested edges and screen-space effects keep their full resolution. */
+ALWAYS_INLINE static void
+radv_emit_xclipse_vrs(struct radv_cmd_buffer *cmd_buffer, const struct radv_physical_device *pdev)
+{
+   const unsigned rate = radv_xclipse_vrs_rate(pdev);
+   if (likely(!rate))
+      return;
+
+   const struct radv_dynamic_state *d = &cmd_buffer->state.dynamic;
+   const struct radv_rendering_state *render = &cmd_buffer->state.render;
+   const struct radv_shader *ps = cmd_buffer->state.shaders[MESA_SHADER_FRAGMENT];
+   const bool api_vrs_disabled = d->vk.fsr.fragment_size.width == 1 && d->vk.fsr.fragment_size.height == 1 &&
+                                 d->vk.fsr.combiner_ops[0] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR &&
+                                 d->vk.fsr.combiner_ops[1] == VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
+   const bool on = api_vrs_disabled && !render->vrs_att.iview && ps && ps->info.ps.xclipse_vrs_safe &&
+                   (render->ds_att_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) && d->vk.ds.depth.test_enable &&
+                   radv_get_rasterization_samples(cmd_buffer) == 1 && !radv_is_sample_shading_enabled(cmd_buffer, NULL);
+   const uint8_t want = on ? rate : 0;
+
+   if (want == cmd_buffer->state.xclipse_vrs)
+      return;
+
+   if (!want) {
+      radv_emit_fsr_state(cmd_buffer);
+      return;
+   }
+
+   struct radv_cmd_stream *cs = cmd_buffer->cs;
+   radeon_begin(cs);
+   radeon_opt_set_uconfig_reg(R_03098C_GE_VRS_RATE, AC_TRACKED_GE_VRS_RATE,
+                              S_03098C_RATE_X(rate & 1) | S_03098C_RATE_Y(rate >> 1));
+   radeon_opt_set_context_reg(R_028848_PA_CL_VRS_CNTL, AC_TRACKED_PA_CL_VRS_CNTL, 0);
+   radeon_end();
+   cmd_buffer->state.xclipse_vrs = want;
+}
+
 ALWAYS_INLINE static void
 radv_emit_draw_registers(struct radv_cmd_buffer *cmd_buffer, bool indexed_draw, uint32_t draw_vertex_count,
-                         bool instanced_draw, bool indirect_draw, bool count_from_stream_output)
+                         uint32_t instance_count, bool indirect_draw, bool count_from_stream_output)
 {
+   const bool instanced_draw = instance_count > 1;
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const bool primitive_restart_en = radv_is_primitive_restart_enabled(cmd_buffer, indexed_draw);
@@ -8157,10 +8373,17 @@ radv_emit_draw_registers(struct radv_cmd_buffer *cmd_buffer, bool indexed_draw, 
       disable_instance_packing = true;
    }
 
+   /* last_index_type -2: a non-indexed draw clobbered VGT_INDEX_TYPE, but the last value written
+    * had DISABLE_INSTANCE_PACKING clear. A following non-indexed draw that also wants it clear
+    * needs no write: the index type itself is unused. This was one 2-dword packet per draw
+    * (the vendor driver sends none for non-indexed draws).
+    */
    if ((indexed_draw && state->index_buffer.index_type != state->last_index_type) ||
        (gpu_info->gfx_level == GFX10_3 &&
         (state->last_index_type == -1 ||
-         disable_instance_packing != G_028A7C_DISABLE_INSTANCE_PACKING(state->last_index_type)))) {
+         (state->last_index_type == -2 ? disable_instance_packing
+                                        : disable_instance_packing !=
+                                             G_028A7C_DISABLE_INSTANCE_PACKING(state->last_index_type))))) {
       uint32_t index_type =
          state->index_buffer.index_type | S_028A7C_DISABLE_INSTANCE_PACKING(disable_instance_packing);
 
@@ -8175,7 +8398,38 @@ radv_emit_draw_registers(struct radv_cmd_buffer *cmd_buffer, bool indexed_draw, 
 
       radeon_end();
 
-      state->last_index_type = index_type;
+      /* A non-indexed draw clobbers the register right after this write. */
+      if (indexed_draw)
+         state->last_index_type = index_type;
+      else
+         state->last_index_type = disable_instance_packing ? -1 : -2;
+   }
+
+   radv_emit_xclipse_vrs(cmd_buffer, pdev);
+
+   const unsigned zpp_max = radv_xclipse_zpp_max(pdev);
+   if (unlikely(zpp_max)) {
+      const unsigned kinds = radv_xclipse_zpp_kinds(pdev);
+      bool zpp_on;
+      if (indirect_draw || count_from_stream_output)
+         zpp_on = kinds & RADV_XCLIPSE_ZPP_INDIRECT;
+      else if (instanced_draw)
+         zpp_on = (kinds & RADV_XCLIPSE_ZPP_INSTANCED) && (uint64_t)draw_vertex_count * instance_count <= zpp_max;
+      else
+         zpp_on = draw_vertex_count <= zpp_max;
+      /* The depth pre-pass makes precise occlusion counts wrong: CTS fragment_operations
+       * occlusion_query.precise_* and early_fragment sample_count_* failed (27 on the 920, 30 on
+       * the 530), all passing with ZPP off. */
+      if (state->perfect_occlusion_queries_enabled)
+         zpp_on = false;
+      const uint8_t zpp = zpp_on ? 2 : 1;
+      if (zpp != state->xclipse_zpp) {
+         radeon_begin(cs);
+         radeon_set_context_reg(R_028C54_PA_SC_BINNER_CNTL_2,
+                                ac_xclipse_pbb(gpu_info)->cntl_2 | (zpp == 2 ? 1u << 11 : 0));
+         radeon_end();
+         state->xclipse_zpp = zpp;
+      }
    }
 
    if (primitive_restart_en != state->last_primitive_restart_en ||
@@ -8618,6 +8872,8 @@ radv_init_default_state(struct radv_cmd_buffer *cmd_buffer)
       cmd_buffer->state.dynamic.color_write_enable = 0xffffffffu;
 
       cmd_buffer->state.last_index_type = -1;
+      cmd_buffer->state.xclipse_zpp = 0;
+      cmd_buffer->state.xclipse_vrs = 0;
       cmd_buffer->state.last_primitive_restart_en = pdev->info.gfx_level >= GFX11 ? false : -1;
       cmd_buffer->state.last_num_instances = -1;
       cmd_buffer->state.last_first_instance = -1;
@@ -8742,6 +8998,13 @@ radv_BeginCommandBuffer(VkCommandBuffer commandBuffer, const VkCommandBufferBegi
    }
 
    radv_xprof_begin_cmdbuf(cmd_buffer);
+
+   /* Xclipse: shader query counters go to the device-global buffer (no GDS),
+    * shared by primaries and secondaries like GDS would be. */
+   if (device->shader_query_bo) {
+      cmd_buffer->state.shader_query_buf_va = radv_buffer_get_va(device->shader_query_bo);
+      radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, device->shader_query_bo);
+   }
 
    if (cmd_buffer->vk.level == VK_COMMAND_BUFFER_LEVEL_SECONDARY) {
       const VkCommandBufferInheritanceDescriptorHeapInfoEXT *heap_info =
@@ -9160,8 +9423,10 @@ radv_bind_descriptor_set(struct radv_cmd_buffer *cmd_buffer, VkPipelineBindPoint
    assert(set);
    assert(!(set->header.layout->flags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT));
 
-   if (set->header.bo)
+   if (set->header.bo && set->header.bo != cmd_buffer->state.last_set_bo) {
       radv_cs_add_buffer(ws, cs->b, set->header.bo);
+      cmd_buffer->state.last_set_bo = set->header.bo;
+   }
 }
 
 static void
@@ -9346,9 +9611,15 @@ VKAPI_ATTR void VKAPI_CALL
 radv_CmdPushConstants2(VkCommandBuffer commandBuffer, const VkPushConstantsInfo *pPushConstantsInfo)
 {
    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
-   memcpy(cmd_buffer->push_constants + pPushConstantsInfo->offset, pPushConstantsInfo->pValues,
-          pPushConstantsInfo->size);
-   cmd_buffer->push_constant_stages |= pPushConstantsInfo->stageFlags;
+   uint8_t *dst = cmd_buffer->push_constants + pPushConstantsInfo->offset;
+
+   /* Stages whose user SGPRs already hold these bytes need no re-emit: apps (and perfax) push the
+    * same values before every draw, which cost 6+ dwords of SET_SH_REG per draw. */
+   if (memcmp(dst, pPushConstantsInfo->pValues, pPushConstantsInfo->size)) {
+      memcpy(dst, pPushConstantsInfo->pValues, pPushConstantsInfo->size);
+      cmd_buffer->push_constant_clean_stages = 0;
+   }
+   cmd_buffer->push_constant_stages |= pPushConstantsInfo->stageFlags & ~cmd_buffer->push_constant_clean_stages;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -9891,6 +10162,14 @@ radv_bind_task_shader(struct radv_cmd_buffer *cmd_buffer, const struct radv_shad
          return;
       }
       cmd_buffer->queue_state.task_rings_needed = true;
+
+      /* It is dispatched as a compute shader: its spills use the compute scratch ring (user SGPRs
+       * 0-1 and COMPUTE_TMPRING_SIZE from the preamble), which has to be sized for it. Without this a
+       * task shader that spills (64-bit atomics on a large shared struct) hung the GPU. */
+      cmd_buffer->queue_state.compute_scratch_size_per_wave_needed =
+         MAX2(cmd_buffer->queue_state.compute_scratch_size_per_wave_needed, ts->config.scratch_bytes_per_wave);
+      cmd_buffer->queue_state.compute_scratch_waves_wanted =
+         MAX2(cmd_buffer->queue_state.compute_scratch_waves_wanted, radv_get_max_scratch_waves(device, (struct radv_shader *)ts));
       return;
    }
 
@@ -10059,12 +10338,15 @@ radv_reset_shader_object_state(struct radv_cmd_buffer *cmd_buffer, VkPipelineBin
       }
       break;
    case VK_PIPELINE_BIND_POINT_GRAPHICS:
+      if (!cmd_buffer->state.has_shader_objs)
+         break;
       radv_foreach_stage (s, RADV_GRAPHICS_STAGE_BITS) {
          if (cmd_buffer->state.shader_objs[s]) {
             radv_bind_shader(cmd_buffer, NULL, s);
             cmd_buffer->state.shader_objs[s] = NULL;
          }
       }
+      cmd_buffer->state.has_shader_objs = false;
       break;
    default:
       break;
@@ -10084,7 +10366,9 @@ radv_bind_compute_pipeline(struct radv_cmd_buffer *cmd_buffer, struct radv_compu
    cmd_buffer->state.compute_pipeline = compute_pipeline;
    cmd_buffer->state.dirty |= RADV_CMD_DIRTY_COMPUTE_PIPELINE;
    cmd_buffer->push_constant_stages |= VK_SHADER_STAGE_COMPUTE_BIT;
-   cmd_buffer->state.prefetch_L2_mask |= RADV_PREFETCH_CS;
+   cmd_buffer->push_constant_clean_stages = 0;
+   if (!radv_cp_dma_prefetch_off(radv_cmd_buffer_device(cmd_buffer)))
+      cmd_buffer->state.prefetch_L2_mask |= RADV_PREFETCH_CS;
 }
 
 static ALWAYS_INLINE void
@@ -10111,7 +10395,9 @@ radv_bind_rt_pipeline(struct radv_cmd_buffer *cmd_buffer, struct radv_ray_tracin
    cmd_buffer->state.rt_pipeline = rt_pipeline;
    cmd_buffer->state.dirty |= RADV_CMD_DIRTY_RAY_TRACING_PIPELINE;
    cmd_buffer->push_constant_stages |= RADV_RT_STAGE_BITS;
-   cmd_buffer->state.prefetch_L2_mask |= RADV_PREFETCH_RT;
+   cmd_buffer->push_constant_clean_stages = 0;
+   if (!radv_cp_dma_prefetch_off(device))
+      cmd_buffer->state.prefetch_L2_mask |= RADV_PREFETCH_RT;
 
    /* Bind the stack size when it's not dynamic. */
    if (rt_pipeline->stack_size != -1u)
@@ -10142,9 +10428,10 @@ radv_bind_graphics_pipeline(struct radv_cmd_buffer *cmd_buffer, struct radv_grap
 
    cmd_buffer->state.dirty |= RADV_CMD_DIRTY_GRAPHICS_PIPELINE;
    cmd_buffer->push_constant_stages |= graphics_pipeline->active_stages;
+   cmd_buffer->push_constant_clean_stages = 0;
 
    /* Prefetch all pipeline shaders at first draw time. */
-   if (pdev->info.gfx_level >= GFX7)
+   if (pdev->info.gfx_level >= GFX7 && !radv_cp_dma_prefetch_off(radv_cmd_buffer_device(cmd_buffer)))
       cmd_buffer->state.prefetch_L2_mask |= RADV_PREFETCH_GFX_SHADERS;
 
    const struct radv_shader *ps = radv_get_shader(graphics_pipeline->base.shaders, MESA_SHADER_FRAGMENT);
@@ -10965,6 +11252,8 @@ radv_invalidate_state(struct radv_cmd_buffer *cmd_buffer)
    bool cp_dma_realignment_busy = cmd_buffer->state.cp_dma_realignment_is_busy;
    uint32_t perfect_occlusion_queries_enabled_save = cmd_buffer->state.perfect_occlusion_queries_enabled;
    bool uses_draw_indirect = cmd_buffer->state.uses_draw_indirect;
+   /* Queries begun before the secondaries still read their end values from it. */
+   uint64_t shader_query_buf_va_save = cmd_buffer->state.shader_query_buf_va;
 
    /* From the Vulkan spec 1.4.349:
     *
@@ -10984,6 +11273,7 @@ radv_invalidate_state(struct radv_cmd_buffer *cmd_buffer)
    cmd_buffer->state.cp_dma_realignment_is_busy = cp_dma_realignment_busy;
    cmd_buffer->state.perfect_occlusion_queries_enabled = perfect_occlusion_queries_enabled_save;
    cmd_buffer->state.uses_draw_indirect = uses_draw_indirect;
+   cmd_buffer->state.shader_query_buf_va = shader_query_buf_va_save;
 
    radv_mark_descriptors_dirty(cmd_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS);
    radv_mark_descriptors_dirty(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE);
@@ -11001,6 +11291,9 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
    const bool is_gfx_or_ace = primary->qf == RADV_QUEUE_GENERAL || primary->qf == RADV_QUEUE_COMPUTE;
 
    assert(commandBufferCount > 0);
+
+   /* A secondary may leave other push constant values in the user SGPRs. */
+   primary->push_constant_clean_stages = 0;
 
    if (is_gfx_or_ace) {
       radv_emit_mip_change_flush_default(primary);
@@ -12595,6 +12888,31 @@ radv_emit_direct_draw_indexed_packet(struct radv_cmd_buffer *cmd_buffer, uint32_
       radv_emit_thread_trace_marker(device, cmd_buffer->cs, cmd_buffer->state.cond_render.enabled);
 }
 
+/* Xclipse 920: an indexed multi-draw with an NGG geometry shader and multiview hangs the gfx ring
+ * once it has enough draws (dEQP-VK.draw.*.multi_draw.mosaic.indexed_*.max_draws.*.with_geom.
+ * multiview, 1024 draws; 16 draws pass). A VGT_FLUSH between the draws fixes it, the same remedy as
+ * for consecutive NGG culling draws in radv_before_draw. Legacy GS (RADV_DEBUG=nongg) does not hang. */
+static bool
+radv_xclipse_multi_draw_needs_vgt_flush(const struct radv_cmd_buffer *cmd_buffer)
+{
+   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   const struct radv_shader *s = cmd_buffer->state.last_vgt_shader;
+
+   return unlikely(pdev->info.pci_id == 0x73a0) && cmd_buffer->state.render.view_mask && s && s->info.is_ngg &&
+          s->info.stage == MESA_SHADER_GEOMETRY;
+}
+
+static void
+radv_xclipse_multi_draw_vgt_flush(struct radv_cmd_buffer *cmd_buffer)
+{
+   struct radv_cmd_stream *cs = cmd_buffer->cs;
+
+   radeon_begin(cs);
+   radeon_event_write(V_028A90_VGT_FLUSH);
+   radeon_end();
+}
+
 ALWAYS_INLINE static void
 radv_emit_direct_multi_draw_indexed_packets(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info *info,
                                             uint32_t drawCount, const VkMultiDrawIndexedInfoEXT *minfo, uint32_t stride,
@@ -12608,6 +12926,7 @@ radv_emit_direct_multi_draw_indexed_packets(struct radv_cmd_buffer *cmd_buffer, 
    unsigned i = 0;
    const bool uses_drawid = state->uses_drawid;
    const bool can_eop = !uses_drawid && pdev->info.gfx_level >= GFX10 && pdev->info.gfx_level < GFX12;
+   const bool xclipse_vgt_flush = radv_xclipse_multi_draw_needs_vgt_flush(cmd_buffer);
 
    if (uses_drawid) {
       if (vertexOffset) {
@@ -12624,6 +12943,9 @@ radv_emit_direct_multi_draw_indexed_packets(struct radv_cmd_buffer *cmd_buffer, 
                radeon_set_sh_reg(state->vtx_base_sgpr + sizeof(uint32_t), i);
                radeon_end();
             }
+
+            if (xclipse_vgt_flush && i > 0)
+               radv_xclipse_multi_draw_vgt_flush(cmd_buffer);
 
             radv_emit_draw_indexed_packet_views(cmd_buffer, index_va, remaining_indexes, draw->indexCount, false);
          }
@@ -12646,6 +12968,9 @@ radv_emit_direct_multi_draw_indexed_packets(struct radv_cmd_buffer *cmd_buffer, 
                   radeon_end();
                }
             }
+
+            if (xclipse_vgt_flush && i > 0)
+               radv_xclipse_multi_draw_vgt_flush(cmd_buffer);
 
             radv_emit_draw_indexed_packet_views(cmd_buffer, index_va, remaining_indexes, draw->indexCount, false);
          }
@@ -12676,6 +13001,9 @@ radv_emit_direct_multi_draw_indexed_packets(struct radv_cmd_buffer *cmd_buffer, 
             if (!remaining_indexes && pdev->info.has_zero_index_buffer_bug)
                radv_handle_zero_index_buffer_bug(cmd_buffer, &index_va, &remaining_indexes);
 
+            if (xclipse_vgt_flush && i > 0)
+               radv_xclipse_multi_draw_vgt_flush(cmd_buffer);
+
             radv_emit_draw_indexed_packet_views(cmd_buffer, index_va, remaining_indexes, draw->indexCount,
                                                 can_eop && i < drawCount - 1);
          }
@@ -12693,6 +13021,9 @@ radv_emit_direct_multi_draw_indexed_packets(struct radv_cmd_buffer *cmd_buffer, 
             const bool offset_changes = next && next->vertexOffset != draw->vertexOffset;
             if (i > 0)
                radv_emit_userdata_vertex(cmd_buffer, info, draw->vertexOffset);
+
+            if (xclipse_vgt_flush && i > 0)
+               radv_xclipse_multi_draw_vgt_flush(cmd_buffer);
 
             radv_emit_draw_indexed_packet_views(cmd_buffer, index_va, remaining_indexes, draw->indexCount,
                                                 can_eop && !offset_changes && i < drawCount - 1);
@@ -14326,9 +14657,18 @@ radv_emit_msaa_state(struct radv_cmd_buffer *cmd_buffer)
       radeon_opt_set_context_reg2(R_028C38_PA_SC_AA_MASK_X0Y0_X1Y0, AC_TRACKED_PA_SC_AA_MASK_X0Y0_X1Y0, sample_mask,
                                   sample_mask);
       radeon_opt_set_context_reg(R_028BE0_PA_SC_AA_CONFIG, AC_TRACKED_PA_SC_AA_CONFIG, pa_sc_aa_config);
+      /* ALTERNATE_RBS_PER_TILE stays off on Xclipse, as the vendor programs it: the bit is
+       * reserved on TITAN, and with it set the 960 does not apply the viewport scissor in the
+       * tiles of alternating RBs (draws write far outside a small scissor, svnfrty 24d4052).
+       * RADV_XCLIPSE_ALTRBS=1 turns it back on (A/B). */
+      static int alt_rbs = -1;
+      if (alt_rbs < 0) {
+         const char *e = getenv("RADV_XCLIPSE_ALTRBS");
+         alt_rbs = e ? e[0] == '1' : pdev->info.xclipse_model == AC_XCLIPSE_NONE;
+      }
       radeon_opt_set_context_reg(
          R_028A48_PA_SC_MODE_CNTL_0, AC_TRACKED_PA_SC_MODE_CNTL_0,
-         S_028A48_ALTERNATE_RBS_PER_TILE(pdev->info.gfx_level >= GFX9) | S_028A48_VPORT_SCISSOR_ENABLE(1) |
+         S_028A48_ALTERNATE_RBS_PER_TILE(pdev->info.gfx_level >= GFX9 && alt_rbs) | S_028A48_VPORT_SCISSOR_ENABLE(1) |
             S_028A48_LINE_STIPPLE_ENABLE(d->vk.rs.line.stipple.enable) | S_028A48_MSAA_ENABLE(msaa_enable));
       radeon_opt_set_context_reg(R_028B70_DB_ALPHA_TO_MASK, AC_TRACKED_DB_ALPHA_TO_MASK, db_alpha_to_mask);
       radeon_opt_set_context_reg(R_028804_DB_EQAA, AC_TRACKED_DB_EQAA, db_eqaa);
@@ -14555,7 +14895,7 @@ radv_validate_dynamic_states(struct radv_cmd_buffer *cmd_buffer, uint64_t dynami
 
 static void
 radv_emit_all_graphics_states(struct radv_cmd_buffer *cmd_buffer, bool indexed_draw, uint32_t draw_vertex_count,
-                              bool instanced_draw, bool indirect_draw, bool count_from_stream_output,
+                              uint32_t instance_count, bool indirect_draw, bool count_from_stream_output,
                               uint64_t dynamic_states)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
@@ -14793,7 +15133,7 @@ radv_emit_all_graphics_states(struct radv_cmd_buffer *cmd_buffer, bool indexed_d
 
    radv_emit_shaders_state(cmd_buffer);
 
-   radv_emit_draw_registers(cmd_buffer, indexed_draw, draw_vertex_count, instanced_draw, indirect_draw,
+   radv_emit_draw_registers(cmd_buffer, indexed_draw, draw_vertex_count, instance_count, indirect_draw,
                             count_from_stream_output);
 
    if (late_scissor_emission) {
@@ -14813,7 +15153,7 @@ radv_emit_graphics_states(struct radv_cmd_buffer *cmd_buffer, const struct radv_
                                                 RADV_CMD_DIRTY_STREAMOUT_BUFFER);
    const bool indexed_draw = info->indexed;
    const uint32_t draw_vertex_count = info->count;
-   const bool instanced_draw = info->instance_count > 1;
+   const uint32_t instance_count = info->instance_count;
    const bool indirect_draw = !!info->indirect_va;
    const bool count_from_stream_output = !!info->strmout_va;
 
@@ -14821,12 +15161,12 @@ radv_emit_graphics_states(struct radv_cmd_buffer *cmd_buffer, const struct radv_
       dirty_mask |= RADV_CMD_DIRTY_INDEX_BUFFER;
 
    if (dynamic_states || (cmd_buffer->state.dirty & dirty_mask) || pdev->info.has_gfx9_scissor_bug) {
-      radv_emit_all_graphics_states(cmd_buffer, indexed_draw, draw_vertex_count, instanced_draw, indirect_draw,
+      radv_emit_all_graphics_states(cmd_buffer, indexed_draw, draw_vertex_count, instance_count, indirect_draw,
                                     count_from_stream_output, dynamic_states);
       return;
    }
 
-   radv_emit_draw_registers(cmd_buffer, indexed_draw, draw_vertex_count, instanced_draw, indirect_draw,
+   radv_emit_draw_registers(cmd_buffer, indexed_draw, draw_vertex_count, instance_count, indirect_draw,
                             count_from_stream_output);
 }
 
@@ -14839,6 +15179,8 @@ radv_bind_graphics_shaders(struct radv_cmd_buffer *cmd_buffer)
    bool need_dynamic_descriptors_offset_addr = false;
    bool need_indirect_descriptors = false;
    bool need_push_constants_upload = false;
+
+   cmd_buffer->push_constant_clean_stages = 0;
 
    for (unsigned s = 0; s <= MESA_SHADER_MESH; s++) {
       const struct radv_shader_object *shader_obj = cmd_buffer->state.shader_objs[s];
@@ -14968,9 +15310,12 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
    if (!info->indexed && pdev->info.gfx_level >= GFX7) {
       /* On GFX7 and later, non-indexed draws overwrite VGT_INDEX_TYPE,
        * so the state must be re-emitted before the next indexed
-       * draw.
+       * draw. Keep -2 (see radv_emit_draw_registers) when the last value written had
+       * DISABLE_INSTANCE_PACKING clear.
        */
-      cmd_buffer->state.last_index_type = -1;
+      int32_t last = cmd_buffer->state.last_index_type;
+      cmd_buffer->state.last_index_type =
+         last == -2 || (last >= 0 && !G_028A7C_DISABLE_INSTANCE_PACKING(last)) ? -2 : -1;
    }
 
    if (cmd_buffer->state.dirty & RADV_CMD_DIRTY_GRAPHICS_SHADERS) {
@@ -15053,6 +15398,10 @@ radv_before_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_draw_info
       }
    }
    assert(cs->b->cdw <= cdw_max);
+
+   /* After the flushes above: this draw may leave CB/DB dirty. */
+   cmd_buffer->state.rb_clean = false;
+   cmd_buffer->state.ps_idle = false;
 
    return true;
 }
@@ -15161,6 +15510,8 @@ radv_before_taskmesh_draw(struct radv_cmd_buffer *cmd_buffer, const struct radv_
    assert(!ace_cs || ace_cs->b->cdw <= ace_cdw_max);
 
    cmd_buffer->state.last_index_type = -1;
+   cmd_buffer->state.rb_clean = false;
+   cmd_buffer->state.ps_idle = false;
 
    return true;
 }
@@ -15547,9 +15898,11 @@ radv_xclipse_emit_task_state(struct radv_cmd_buffer *cmd_buffer)
 
    radv_emit_compute_shader(pdev, cs, task_shader, false);
 
-   if (descriptors_state->valid)
-      radv_emit_descriptors_per_stage(device, cs, task_shader, descriptors_state);
-   radv_emit_descriptor_heaps_per_stage(device, cs, task_shader, descriptors_state, cmd_buffer->descriptor_heaps);
+   /* The graphics flush before this has already cleared the dirty bits, and the task shader lives in
+    * the compute registers, which other dispatches overwrite: emit every valid set and heap. */
+   radv_emit_descriptors_per_stage_mask(device, cs, task_shader, descriptors_state, descriptors_state->valid);
+   radv_emit_descriptor_heaps_per_stage_mask(device, cs, task_shader, descriptors_state->valid_heaps,
+                                             cmd_buffer->descriptor_heaps);
 
    if (descriptors_state->dynamic_offset_count) {
       radv_upload_dynamic_descriptors(cmd_buffer, descriptors_state, &va);
@@ -15695,6 +16048,7 @@ radv_xclipse_emit_task_draw(struct radv_cmd_buffer *cmd_buffer, const struct rad
    radv_mark_descriptors_dirty(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE);
    radv_mark_descriptors_dirty(cmd_buffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
    cmd_buffer->push_constant_stages |= VK_SHADER_STAGE_COMPUTE_BIT | RADV_RT_STAGE_BITS;
+   cmd_buffer->push_constant_clean_stages = 0;
    cmd_buffer->state.dirty |= RADV_CMD_DIRTY_COMPUTE_PIPELINE | RADV_CMD_DIRTY_RAY_TRACING_PIPELINE;
 }
 
@@ -15974,6 +16328,9 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
       vk_find_struct_const(pGeneratedCommandsInfo->pNext, GENERATED_COMMANDS_SHADER_INFO_EXT);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
+   /* The generated sequences can bind other shaders. */
+   cmd_buffer->state.emitted_ngg_vs = NULL;
+
    if (ies) {
       radv_cs_add_buffer(device->ws, cs->b, ies->bo);
 
@@ -16075,6 +16432,9 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
          radv_dgc_execute_ib(cmd_buffer, pGeneratedCommandsInfo);
       }
    }
+
+   /* The generated commands may have written other push constant values. */
+   cmd_buffer->push_constant_clean_stages = 0;
 
    if (rt) {
       radv_after_trace_rays(cmd_buffer);
@@ -16497,6 +16857,7 @@ radv_before_dispatch(struct radv_cmd_buffer *cmd_buffer, struct radv_compute_pip
        */
       radv_mark_descriptors_dirty(cmd_buffer, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR);
       cmd_buffer->push_constant_stages |= RADV_RT_STAGE_BITS;
+      cmd_buffer->push_constant_clean_stages = 0;
       cmd_buffer->state.dirty |= RADV_CMD_DIRTY_RAY_TRACING_PIPELINE;
    }
 }
@@ -16573,6 +16934,7 @@ radv_before_trace_rays(struct radv_cmd_buffer *cmd_buffer, struct radv_ray_traci
        */
       radv_mark_descriptors_dirty(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE);
       cmd_buffer->push_constant_stages |= VK_SHADER_STAGE_COMPUTE_BIT;
+      cmd_buffer->push_constant_clean_stages = 0;
       cmd_buffer->state.dirty |= RADV_CMD_DIRTY_COMPUTE_PIPELINE;
    }
 }
@@ -17381,6 +17743,21 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
    if (is_compute)
       cmd_buffer->state.flush_bits &= AC_BARRIER_ALL_COMPUTE;
 
+   /* Xclipse: no draw since the last full CB/DB flush, so the RB caches are empty and a CB/DB
+    * flush only buys an EOP wait. Keep the compute wait it implied. The vendor sends none either.
+    * Likewise drop VS/PS waits while no draw ran since the last one. */
+   const uint64_t rb_bits = AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB |
+                            AC_BARRIER_SYNC_AND_INV_CB_META | AC_BARRIER_SYNC_AND_INV_DB_META;
+   if ((cmd_buffer->state.flush_bits & (rb_bits | AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_VS)) &&
+       (cmd_buffer->state.rb_clean || cmd_buffer->state.ps_idle) && !is_compute && !radv_xclipse_rbclean_off()) {
+      if (cmd_buffer->state.rb_clean && (cmd_buffer->state.flush_bits & rb_bits)) {
+         cmd_buffer->state.flush_bits &= ~rb_bits;
+         cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CS;
+      }
+      if (cmd_buffer->state.ps_idle && !(cmd_buffer->state.flush_bits & rb_bits))
+         cmd_buffer->state.flush_bits &= ~(AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_VS);
+   }
+
    if (!cmd_buffer->state.flush_bits) {
       /* No flush to emit means no PWS ACQUIRE; drop any acquire point left by barriers that didn't
        * contribute flush bits so it stays in sync with flush_bits.
@@ -17422,6 +17799,17 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
 
    if (cmd_buffer->state.flush_bits & AC_BARRIER_INV_L2)
       cmd_buffer->state.rb_noncoherent_dirty = false;
+
+   if (!is_compute && pdev->info.xclipse_model != AC_XCLIPSE_NONE &&
+       (cmd_buffer->state.flush_bits & (AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB)) ==
+          (AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB))
+      cmd_buffer->state.rb_clean = true;
+
+   /* Every CB/DB flush and BOTTOM_OF_PIPE ends in an EOP wait, which covers PS too. */
+   if (!is_compute && pdev->info.xclipse_model != AC_XCLIPSE_NONE &&
+       (cmd_buffer->state.flush_bits & (AC_BARRIER_SYNC_PS | AC_BARRIER_SYNC_AND_INV_CB | AC_BARRIER_SYNC_AND_INV_DB |
+                                        AC_BARRIER_SYNC_BOTTOM_OF_PIPE)))
+      cmd_buffer->state.ps_idle = true;
 
    /* Clear the caches that have been flushed to avoid syncing too much
     * when there is some pending active queries.
@@ -17590,6 +17978,15 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
 
          radv_handle_image_transition_separate(cmd_buffer, image, src_layout, dst_layout, src_stencil_layout,
                                                dst_stencil_layout, src_qf_index, dst_qf_index, range, sample_locs_info);
+
+         /* Host writes through a mapping reach only the 96-bit image: refresh its sampled copy. */
+         const VkImageMemoryBarrier2 *ib = &dep_info->pImageMemoryBarriers[i];
+         if (image->xclipse_fmt96 &&
+             (ib->oldLayout == VK_IMAGE_LAYOUT_PREINITIALIZED || (ib->srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT) ||
+              (ib->srcAccessMask & VK_ACCESS_2_HOST_WRITE_BIT))) {
+            cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2;
+            radv_xclipse_fmt96_refresh(cmd_buffer, image);
+         }
       }
    }
 
@@ -18572,6 +18969,7 @@ radv_bind_compute_shader(struct radv_cmd_buffer *cmd_buffer, struct radv_shader_
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
+   cmd_buffer->push_constant_clean_stages = 0;
    radv_bind_shader(cmd_buffer, shader, MESA_SHADER_COMPUTE);
 
    if (!shader_obj)
@@ -18610,6 +19008,7 @@ radv_CmdBindShadersEXT(VkCommandBuffer commandBuffer, uint32_t stageCount, const
          shader_obj = radv_shader_object_from_handle(pShaders[i]);
 
       cmd_buffer->state.shader_objs[stage] = shader_obj;
+      cmd_buffer->state.has_shader_objs |= shader_obj != NULL;
       stages |= pStages[i];
    }
 
@@ -18746,4 +19145,5 @@ radv_CmdPushDataEXT(VkCommandBuffer commandBuffer, const VkPushDataInfoEXT *pPus
    memcpy(cmd_buffer->push_constants + pPushDataInfo->offset, pPushDataInfo->data.address, pPushDataInfo->data.size);
 
    cmd_buffer->push_constant_stages |= RADV_GRAPHICS_STAGE_BITS | RADV_RT_STAGE_BITS | VK_SHADER_STAGE_COMPUTE_BIT;
+   cmd_buffer->push_constant_clean_stages = 0;
 }

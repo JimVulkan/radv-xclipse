@@ -400,6 +400,11 @@ ac_translate_tex_dataformat(const struct radeon_info *info,
             return ~0;
 
          return V_008F14_IMG_DATA_FORMAT_4_4_4_4;
+      case 2:
+         /* Vulkan R4G4_UNORM_PACK8 only (FMT 4_4_UNORM in the gfx10 table). */
+         if (desc->format == PIPE_FORMAT_G4R4_UNORM)
+            return V_008F14_IMG_DATA_FORMAT_4_4;
+         return ~0;
       }
       break;
    case 8:

@@ -3012,8 +3012,9 @@ vop3_can_use_vop2acc(ra_ctx& ctx, Instruction* instr)
 
    if (instr->isVOP3P()) {
       /* opsel_hi is implicitly 1 except for inline constant operands of v_pk_fmac_f16 on gfx11+ */
-      bool inline_implicit_opsel_hi =
-         instr->opcode != aco_opcode::v_pk_fma_f16 || ctx.program->gfx_level < GFX11;
+      bool inline_implicit_opsel_hi = instr->opcode != aco_opcode::v_pk_fma_f16 ||
+                                      ctx.program->gfx_level < GFX11 ||
+                                      ctx.program->gfx10_pk_fmac_inline;
 
       for (unsigned i = 0; i < 3; i++) {
          if (instr->operands[i].isLiteral())

@@ -2993,7 +2993,8 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
       /* Per component needs nothing more: every dword of an SSBO access is checked against the
        * buffer range. Per element, the whole element is out of bounds when any of it is, which
        * is index >= size / stride (the stride is a nonzero constant there); such an access is
-       * moved past any buffer range. */
+       * moved past any buffer range. The offset leaves room for a 32-byte element (64-bit vec4):
+       * from 0xfffffff0 the end of such an element wrapped back into the buffer. */
       if ((robust & SpvRawAccessChainOperandsRobustnessPerElementNVMask) &&
           base->mode == vtn_variable_mode_ssbo) {
          nir_deref_instr *bytes_view =
@@ -3002,7 +3003,7 @@ vtn_handle_variables(struct vtn_builder *b, SpvOp opcode,
          nir_def *size = nir_deref_buffer_array_length(&b->nb, 32, &bytes_view->def,
                                                        .access = base->access);
          nir_def *in_bounds = nir_ult(&b->nb, index, nir_udiv(&b->nb, size, stride));
-         bytes = nir_bcsel(&b->nb, in_bounds, bytes, nir_imm_int(&b->nb, 0xfffffff0));
+         bytes = nir_bcsel(&b->nb, in_bounds, bytes, nir_imm_int(&b->nb, 0xffffff00));
       }
 
       /* D3D raw and structured buffer addresses are dword aligned; a narrower pointee is aligned

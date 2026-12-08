@@ -302,11 +302,15 @@ struct radv_cmd_state {
    VkShaderStageFlags active_stages;
    struct radv_shader *shaders[MESA_VULKAN_SHADER_STAGES];
    struct radv_shader_object *shader_objs[MESA_VULKAN_SHADER_STAGES];
+   /* A shader object was bound since the last graphics pipeline bind cleared them. */
+   bool has_shader_objs;
 
    uint32_t prefetch_L2_mask;
 
    struct radv_graphics_pipeline *graphics_pipeline;
    struct radv_shader_part *emitted_vs_prolog;
+   /* The NGG VS whose registers are programmed, when no other geometry stage was emitted since. */
+   const struct radv_shader *emitted_ngg_vs;
    struct radv_shader *gs_copy_shader;
    struct radv_shader *last_vgt_shader;
    struct radv_shader *emitted_ps;
@@ -356,6 +360,16 @@ struct radv_cmd_state {
 
    /* Whether any images that are not L2 coherent are dirty from the CB. */
    bool rb_noncoherent_dirty;
+
+   /* Xclipse: CB/DB (and their metadata caches) were flushed and invalidated and no draw ran
+    * since, so they hold nothing. Zeroed (dirty) on begin and by radv_invalidate_state. */
+   bool rb_clean;
+   /* Xclipse: a PS wait (or an EOP wait) ran and no draw since, so no VS/PS wave is in flight. A
+    * PS_PARTIAL_FLUSH on an idle pipe still costs ~0.75 us on the 920. */
+   bool ps_idle;
+
+   /* Last compute shader prefetched into L2 by this command buffer. */
+   const struct radv_shader *prefetched_cs;
 
    /* Inheritance info. */
    VkQueryPipelineStatisticFlags inherited_pipeline_statistics;
@@ -413,6 +427,11 @@ struct radv_cmd_state {
    uint32_t last_primitive_restart_index;
    int32_t last_index_type;
    int32_t last_primitive_restart_en;
+   uint8_t xclipse_zpp; /* PA_SC_BINNER_CNTL_2.ZPP_ENABLED as last written: 0 unknown, 1 off, 2 on */
+   uint8_t xclipse_vrs; /* Coarse rate this driver last forced: 0 none, bit 0 = 2 wide, bit 1 = 2 high */
+   /* The descriptor-set BO last added to cmd_buffer->cs (sets from one pool share it). The state is
+    * cleared with the CS, so the BO is in the CS's list while this is set. */
+   struct radeon_winsys_bo *last_set_bo;
    bool last_vertex_offset_valid;
 
    /* SQTT related state. */
@@ -498,6 +517,8 @@ struct radv_cmd_buffer {
 
    uint8_t push_constants[MAX_PUSH_CONSTANTS_SIZE];
    VkShaderStageFlags push_constant_stages;
+   /* Stages whose last push constant emit used the current push_constants bytes. */
+   VkShaderStageFlags push_constant_clean_stages;
 
    struct radv_descriptor_state descriptors[MAX_BIND_POINTS];
 

@@ -892,6 +892,102 @@ can_pipeline_loads(nir_loop *loop)
    return interesting_loads;
 }
 
+static bool
+factor_remap_src(nir_src *src, void *data)
+{
+   struct hash_entry *he = _mesa_hash_table_search(data, src->ssa);
+   if (he)
+      nir_src_rewrite(src, he->data);
+   return true;
+}
+
+/* The unroll factor for a loop with an exact trip count that is too long to unroll fully: the
+ * largest k in 8, 4, 2 that divides the trip count, leaves at least two iterations and keeps k times
+ * the loop's cost within options->loop_unroll_factor_max_cost. 0 means leave the loop alone.
+ */
+static unsigned
+exact_unroll_factor(nir_shader *shader, nir_loop *loop, bool has_nested_loop)
+{
+   const unsigned max_cost = shader->options->loop_unroll_factor_max_cost;
+   nir_loop_info *li = loop->info;
+
+   if (!max_cost || has_nested_loop || loop->factor_unrolled ||
+       loop->control == nir_loop_control_dont_unroll || !li->exact_trip_count_known ||
+       li->complex_loop || !li->limiting_terminator ||
+       !list_is_singular(&li->loop_terminator_list))
+      return 0;
+
+   for (unsigned k = 8; k >= 2; k /= 2) {
+      if (li->max_trip_count % k == 0 && li->max_trip_count / k >= 2 && li->instr_cost * k <= max_cost)
+         return k;
+   }
+   return 0;
+}
+
+/**
+ * Unroll a loop with an exact trip count N and a single exit by a factor k that divides N:
+ *
+ *     loop {                       loop {
+ *        header                       header
+ *        if (cond) break;    ->       if (cond) break;
+ *        body                         body
+ *     }                               header body    (k - 1 times)
+ *                                  }
+ *
+ * The exit can only be taken after a multiple of k iterations, so the k - 1 tests that would sit
+ * between the copies are dropped (their conditions are left dead). Every copy still runs the
+ * header, so the header still runs N + 1 times.
+ */
+static void
+factor_unroll(nir_loop *loop, unsigned k)
+{
+   nir_loop_terminator *term = loop->info->limiting_terminator;
+   assert(nir_is_trivial_loop_if(term->nif, term->break_block));
+
+   loop_prepare_for_unroll(loop);
+
+   nir_block *first_break_block;
+   nir_block *first_continue_block;
+   get_first_blocks_in_terminator(term, &first_break_block, &first_continue_block);
+
+   /* The continue-from side of the terminator becomes part of the body. */
+   nir_cf_list continue_from_lst;
+   nir_cf_extract(&continue_from_lst, nir_before_block(first_continue_block),
+                  nir_after_block(term->continue_from_block));
+   nir_cf_reinsert(&continue_from_lst, nir_after_cf_node(&term->nif->cf_node));
+
+   nir_cf_list lp_header, lp_body;
+   nir_cf_extract(&lp_header, nir_before_block(nir_loop_first_block(loop)),
+                  nir_before_cf_node(&term->nif->cf_node));
+   nir_cf_extract(&lp_body, nir_after_cf_node(&term->nif->cf_node),
+                  nir_after_block(nir_loop_last_block(loop)));
+
+   struct hash_table *remap_table = _mesa_pointer_hash_table_create(NULL);
+
+   /* First copy of the header, then point the terminator (condition and break side) at it. */
+   nir_cf_list_clone_and_reinsert(&lp_header, &loop->cf_node, nir_before_cf_node(&term->nif->cf_node),
+                                  remap_table);
+   factor_remap_src(&term->nif->condition, remap_table);
+   nir_foreach_block_in_cf_node(block, &term->nif->cf_node) {
+      nir_foreach_instr(instr, block)
+         nir_foreach_src(instr, factor_remap_src, remap_table);
+   }
+
+   nir_cf_list_clone_and_reinsert(&lp_body, &loop->cf_node, nir_after_cf_list(&loop->body), remap_table);
+   for (unsigned i = 1; i < k; i++) {
+      nir_cf_list_clone_and_reinsert(&lp_header, &loop->cf_node, nir_after_cf_list(&loop->body),
+                                     remap_table);
+      nir_cf_list_clone_and_reinsert(&lp_body, &loop->cf_node, nir_after_cf_list(&loop->body),
+                                     remap_table);
+   }
+
+   nir_cf_delete(&lp_header);
+   nir_cf_delete(&lp_body);
+   _mesa_hash_table_destroy(remap_table, NULL);
+
+   loop->factor_unrolled = true;
+}
+
 /*
  * Returns true if we should unroll the loop, otherwise false.
  */
@@ -1113,8 +1209,18 @@ process_loops(nir_function_impl *impl, nir_cf_node *cf_node, bool *has_nested_lo
           (!breaks_after_first_iteration && has_nested_loop))
          goto exit;
 
-      if (!check_unrolling_restrictions(impl->function->shader, loop))
+      /* A loop already unrolled by a factor is left as it is. */
+      if (loop->factor_unrolled)
          goto exit;
+
+      if (!check_unrolling_restrictions(impl->function->shader, loop)) {
+         const unsigned k = exact_unroll_factor(impl->function->shader, loop, has_nested_loop);
+         if (k) {
+            factor_unroll(loop, k);
+            progress = true;
+         }
+         goto exit;
+      }
 
       if (loop->info->exact_trip_count_known) {
          simple_unroll(loop);

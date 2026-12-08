@@ -27,6 +27,8 @@ struct radv_debug_nir;
 struct radv_compiler_info;
 struct vk_sampler_state_array;
 
+bool radv_nir_lower_xclipse_filter(nir_shader *shader, const struct radv_compiler_info *compiler_info);
+
 bool radv_nir_lower_descriptors(nir_shader *shader, const struct radv_compiler_info *compiler_info,
                                 const struct radv_shader_stage *stage);
 

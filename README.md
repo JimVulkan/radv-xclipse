@@ -50,6 +50,11 @@ The NDK path can also come from `ANDROID_NDK_HOME` or `ANDROID_NDK_ROOT`. The bu
 writes a package to `dist/`: a zip with `meta.json`, `vulkan.radeon.so` and `NOTICE.txt`, for
 emulators that load custom Vulkan drivers from a zip.
 
+The Android build is profile-guided: `pgo/radv.profdata` was recorded on an Xclipse 920 running
+this exact source, and the script builds with it and ThinLTO. Draw recording takes about half the
+CPU time it does without it. Set `NO_PGO=1` to build without the profile and LTO. A profile only
+matches the source it was recorded on, so after changing the driver, build with `NO_PGO=1`.
+
 ### Bannerlator (Wayland)
 
 ```sh

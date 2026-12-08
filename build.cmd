@@ -49,6 +49,17 @@ if not exist "%BUILD%" mkdir "%BUILD%"
    echo endian = 'little'
 )
 
+rem PGO: pgo\radv.profdata was trained on this exact source (Xclipse 920, probes and CTS subsets).
+rem Built with ThinLTO as it was measured. NO_PGO=1 builds without both.
+set "FLAGS='-march=armv8.2-a'"
+set "LTO="
+set "PROF=%~dp0pgo\radv.profdata"
+set "PROF=%PROF:\=/%"
+if "%NO_PGO%"=="" if exist "%~dp0pgo\radv.profdata" (
+   set "FLAGS='-march=armv8.2-a', '-fprofile-use=%PROF%', '-Wno-profile-instr-unprofiled', '-Wno-profile-instr-out-of-date', '-Wno-backend-plugin'"
+   set "LTO=-Db_lto=true -Db_lto_mode=thin -Dallow-broken-lto=true"
+)
+
 if exist "%BUILD%\build.ninja" goto :build
 call meson setup "%BUILD%" --cross-file "%BUILD%\cross.ini" ^
    -Dbuildtype=debugoptimized -Db_ndebug=true ^
@@ -59,7 +70,7 @@ call meson setup "%BUILD%" --cross-file "%BUILD%\cross.ini" ^
    -Dglx=disabled -Dgbm=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled ^
    -Dallow-fallback-for=libdrm,perfetto --force-fallback-for=expat,libdrm,zlib ^
    -Dlibdrm:default_library=static -Dexpat:default_library=static -Dzlib:default_library=static ^
-   -Dc_args=-march=armv8.2-a -Dcpp_args=-march=armv8.2-a
+   %LTO% "-Dc_args=[%FLAGS%]" "-Dcpp_args=[%FLAGS%]"
 if errorlevel 1 exit /b 1
 
 :build

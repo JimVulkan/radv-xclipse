@@ -1415,6 +1415,10 @@ radv_can_fast_clear_color(struct radv_cmd_buffer *cmd_buffer, const struct radv_
    if (!iview || !iview->support_fast_clear)
       return radv_xprof_clear(cmd_buffer, iview, false, RADV_XCLR_NO_SUPPORT, &clear_value, sizeof(clear_value));
 
+   /* Xclipse: no CMASK fast clear of MSAA targets (the vendor never fast-clears MSAA). */
+   if (pdev->info.gfx11_shader_core && iview->image->vk.samples > 1)
+      return radv_xprof_clear(cmd_buffer, iview, false, RADV_XCLR_NO_SUPPORT, &clear_value, sizeof(clear_value));
+
    if (!radv_layout_can_fast_clear(device, iview->image, iview->vk.base_mip_level, image_layout,
                                    radv_image_queue_family_mask(iview->image, cmd_buffer->qf)))
       return radv_xprof_clear(cmd_buffer, iview, false, RADV_XCLR_LAYOUT, &clear_value, sizeof(clear_value));
@@ -2022,6 +2026,14 @@ radv_cmd_clear_image(VkCommandBuffer commandBuffer, VkImage image_h, VkImageLayo
          format = VK_FORMAT_R32_UINT;
          internal_clear_value.color.uint32[0] = float3_to_rgb9e5(clear_value->color.float32);
       }
+
+      /* 4_4 is not a render target: clear the packed byte as R8_UINT. */
+      if (format == VK_FORMAT_R4G4_UNORM_PACK8) {
+         uint8_t packed;
+         util_format_pack_rgba(PIPE_FORMAT_G4R4_UNORM, &packed, clear_value->color.float32, 1);
+         format = VK_FORMAT_R8_UINT;
+         internal_clear_value.color.uint32[0] = packed;
+      }
    } else {
       internal_clear_value.depthStencil = clear_value->depthStencil;
    }
@@ -2059,6 +2071,7 @@ radv_cmd_clear_image(VkCommandBuffer commandBuffer, VkImage image_h, VkImageLayo
       }
    }
 
+   radv_xclipse_fmt96_refresh(cmd_buffer, image);
    radv_meta_end(cmd_buffer);
    radv_resume_conditional_rendering(cmd_buffer);
 }

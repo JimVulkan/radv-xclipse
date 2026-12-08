@@ -1544,6 +1544,20 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
       }
       break;
    }
+   case nir_op_ineg: {
+      /* lower_ineg turns these into isub in the late algebraic pass, but the inlined software
+       * fp64 library (radv_lower_soft_fp64) can leave a 32-bit ineg behind it. */
+      Temp src = get_alu_src(ctx, instr->src[0]);
+      if (dst.regClass() == s1) {
+         bld.sop2(aco_opcode::s_sub_i32, Definition(dst), bld.def(s1, scc), Operand::zero(), src);
+         break;
+      } else if (dst.regClass() == v1) {
+         bld.vsub32(Definition(dst), Operand::zero(), src);
+         break;
+      }
+      isel_err(&instr->instr, "Unimplemented NIR instr bit size");
+      break;
+   }
    case nir_op_isub: {
       if (dst.regClass() == s1) {
          emit_sop2_instruction(ctx, instr, aco_opcode::s_sub_i32, dst, true);
@@ -1779,18 +1793,22 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
                                   true /* commutative */, false, false, 0x3);
          } else if (nir_src_is_const(instr->src[0].src)) {
             bld.v_mul_imm(Definition(dst), get_alu_src(ctx, instr->src[1]),
-                          nir_src_as_uint(instr->src[0].src), src1_ub <= 0xffffff,
-                          src1_ub <= 0x7fffff);
+                          nir_src_as_uint(instr->src[0].src), src1_ub);
          } else if (nir_src_is_const(instr->src[1].src)) {
             bld.v_mul_imm(Definition(dst), get_alu_src(ctx, instr->src[0]),
-                          nir_src_as_uint(instr->src[1].src), src0_ub <= 0xffffff,
-                          src0_ub <= 0x7fffff);
+                          nir_src_as_uint(instr->src[1].src), src0_ub);
          } else if ((src0_ub <= UINT16_MAX || src1_ub <= UINT16_MAX) &&
                     ctx->program->gfx_level >= GFX9) {
             bool swap = src0_ub <= UINT16_MAX;
             Temp src0 = get_alu_src(ctx, instr->src[swap]);
             Temp src1 = get_alu_src(ctx, instr->src[!swap]);
             bld.vop3(aco_opcode::p_v_mad_u32_u32_u16, Definition(dst), src0, src1, Operand::c32(0));
+         } else if ((src0_ub <= 0xff'ffffu || src1_ub <= 0xff'ffffu) &&
+                    ctx->program->gfx_level >= GFX8 && ctx->program->gfx_level < GFX11) {
+            bool swap = src0_ub <= 0xff'ffffu;
+            Temp src0 = get_alu_src(ctx, instr->src[swap]);
+            Temp src1 = get_alu_src(ctx, instr->src[!swap]);
+            bld.v_mul_u32_u32_u24(Definition(dst), src0, src1);
          } else {
             bld.v_mul_u32(Definition(dst), get_alu_src(ctx, instr->src[0]),
                           get_alu_src(ctx, instr->src[1]));

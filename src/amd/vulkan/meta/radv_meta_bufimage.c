@@ -549,9 +549,20 @@ radv_meta_image_to_buffer(struct radv_cmd_buffer *cmd_buffer, struct radv_meta_b
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    struct radv_image_view src_view;
+   uint32_t texel_scale = 1;
    VkPipelineLayout layout;
    VkPipeline pipeline;
    VkResult result;
+
+   /* Xclipse samples a linear R32G32B32 view as zeros (CTS clear_color_image.*.linear.*r32g32b32*
+    * read back 0). Copy 96-bit images as R32 with three times the width, like the buffer-to-image
+    * and image-to-image paths already do.
+    */
+   if (vk_format_is_96bit(src->format)) {
+      src->format = radv_meta_get_96bit_channel_format(src->format);
+      dst->format = src->format;
+      texel_scale = 3;
+   }
 
    result = get_itob_pipeline(device, src->image, &pipeline, &layout);
    if (result != VK_SUCCESS) {
@@ -587,11 +598,11 @@ radv_meta_image_to_buffer(struct radv_cmd_buffer *cmd_buffer, struct radv_meta_b
 
    radv_meta_bind_compute_pipeline(cmd_buffer, pipeline);
 
-   unsigned push_constants[4] = {offset->x, offset->y, src->layer, dst->pitch};
+   unsigned push_constants[4] = {offset->x * texel_scale, offset->y, src->layer, dst->pitch * texel_scale};
 
    radv_meta_push_constants(cmd_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push_constants), push_constants);
 
-   radv_unaligned_dispatch(cmd_buffer, extent->width, extent->height, 1);
+   radv_unaligned_dispatch(cmd_buffer, extent->width * texel_scale, extent->height, 1);
    fixup_gfx9_cs_copy(cmd_buffer, dst, src, offset, extent, false);
 
    radv_image_view_finish(&src_view);
@@ -862,4 +873,138 @@ radv_meta_clear_image_cs(struct radv_cmd_buffer *cmd_buffer, struct radv_meta_bl
    radv_unaligned_dispatch(cmd_buffer, dst->image->vk.extent.width, dst->image->vk.extent.height, 1);
 
    radv_image_view_finish(&dst_iview);
+}
+
+/* See radv_image::xclipse_fmt96: rewrites the whole 4-channel copy from the 96-bit image. Linear
+ * 96-bit images have one level and one layer, so this is one small dispatch. */
+void
+radv_xclipse_fmt96_refresh(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image)
+{
+   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+   struct radv_image *shadow = image->xclipse_fmt96;
+   if (!shadow || cmd_buffer->qf == RADV_QUEUE_TRANSFER)
+      return;
+
+   const bool is_1d = image->vk.image_type == VK_IMAGE_TYPE_1D;
+   struct {
+      enum radv_meta_object_key_type type;
+      bool is_1d;
+   } key;
+   memset(&key, 0, sizeof(key));
+   key.type = RADV_META_OBJECT_KEY_XCLIPSE_FMT96_CS;
+   key.is_1d = is_1d;
+
+   const VkDescriptorSetLayoutBinding binding = {
+      .binding = 0,
+      .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+      .descriptorCount = 1,
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+   };
+   const VkDescriptorSetLayoutCreateInfo desc_info = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT,
+      .bindingCount = 1,
+      .pBindings = &binding,
+   };
+   const VkPushConstantRange pc_range = {
+      .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+      .size = 16,
+   };
+   const enum radv_meta_object_key_type layout_key = RADV_META_OBJECT_KEY_XCLIPSE_FMT96_CS;
+   VkPipelineLayout layout;
+   VkResult result = vk_meta_get_pipeline_layout(&device->vk, &device->meta_state.device, &desc_info, &pc_range,
+                                                 &layout_key, sizeof(layout_key), &layout);
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd_buffer->vk, result);
+      return;
+   }
+
+   VkPipeline pipeline = vk_meta_lookup_pipeline(&device->meta_state.device, &key, sizeof(key));
+   if (pipeline == VK_NULL_HANDLE) {
+      nir_shader *cs = radv_meta_nir_build_xclipse_fmt96_cs(is_1d);
+      const VkComputePipelineCreateInfo pipeline_info = {
+         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .stage =
+            {
+               .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+               .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+               .module = vk_shader_module_handle_from_nir(cs),
+               .pName = "main",
+            },
+         .layout = layout,
+      };
+      result = vk_meta_create_compute_pipeline(&device->vk, &device->meta_state.device, &pipeline_info, &key,
+                                               sizeof(key), &pipeline);
+      ralloc_free(cs);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmd_buffer->vk, result);
+         return;
+      }
+   }
+
+   const bool own_meta = !cmd_buffer->state.meta.inside_meta_op;
+   if (own_meta)
+      radv_meta_begin(cmd_buffer);
+
+   /* The write that made the 96-bit image current is complete and visible before the expand reads it. */
+   cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CS | AC_BARRIER_SYNC_PS | AC_BARRIER_INV_VMEM |
+                                   radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                                         VK_ACCESS_2_TRANSFER_WRITE_BIT, 0, image, NULL);
+
+   radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, image->bindings[0].bo);
+   radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, shadow->bindings[0].bo);
+
+   struct radv_image_view dst_view;
+   radv_image_view_init(&dst_view, device,
+                        &(VkImageViewCreateInfo){
+                           .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                           .pNext =
+                              &(VkImageViewUsage2CreateInfoKHR){
+                                 .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_2_CREATE_INFO_KHR,
+                                 .usage = VK_IMAGE_USAGE_2_STORAGE_BIT_KHR,
+                              },
+                           .flags = VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA,
+                           .image = radv_image_to_handle(shadow),
+                           .viewType = radv_meta_get_view_type(shadow, false),
+                           .format = shadow->vk.format,
+                           .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                                .baseMipLevel = 0,
+                                                .levelCount = 1,
+                                                .baseArrayLayer = 0,
+                                                .layerCount = 1},
+                        },
+                        NULL);
+
+   radv_meta_bind_descriptors(cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 1,
+                              (VkDescriptorGetInfoEXT[]){{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_GET_INFO_EXT,
+                                                          .type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                                          .data.pStorageImage = (VkDescriptorImageInfo[]){
+                                                             {
+                                                                .sampler = VK_NULL_HANDLE,
+                                                                .imageView = radv_image_view_to_handle(&dst_view),
+                                                                .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                                             },
+                                                          }}});
+
+   radv_meta_bind_compute_pipeline(cmd_buffer, pipeline);
+
+   const uint64_t va = image->bindings[0].addr + image->planes[0].surface.u.gfx9.surf_offset;
+   const uint32_t constants[4] = {
+      va,
+      va >> 32,
+      radv_xclipse_linear_row_pitch(image),
+      radv_xclipse_fmt96_alpha(image->vk.format),
+   };
+   radv_meta_push_constants(cmd_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), constants);
+
+   radv_unaligned_dispatch(cmd_buffer, image->vk.extent.width, image->vk.extent.height, 1);
+
+   radv_image_view_finish(&dst_view);
+
+   if (own_meta)
+      radv_meta_end(cmd_buffer);
+
+   /* Later readers of the copy are ordered by the application's barrier on the 96-bit image only, which
+    * does not name this dispatch's writes: make them visible now. */
+   cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CS | AC_BARRIER_INV_VMEM | AC_BARRIER_WB_L2;
 }

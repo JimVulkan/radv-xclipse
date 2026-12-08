@@ -29,9 +29,9 @@ bool ac_titan_sh_cu_masks = false;
 int ac_titan_cb_ext_slot = -1;
 int ac_titan_cb_view_slot = -1;
 uint32_t ac_titan_regmap_hits = 0;
-
-#define AC_TITAN_CTX_DWORDS ((SI_CONTEXT_REG_END - SI_CONTEXT_REG_OFFSET) / 4)
-#define AC_TITAN_SH_DWORDS  ((SI_SH_REG_END - SI_SH_REG_OFFSET) / 4)
+uint16_t ac_titan_ctx_tab[AC_TITAN_CTX_DWORDS];
+uint16_t ac_titan_sh_tab[AC_TITAN_SH_DWORDS];
+bool ac_titan_runcheck_on = false;
 
 /* Two kinds of collision:
  *   MOVED x MOVED    two entries land on the same destination: a table bug, fatal.
@@ -164,12 +164,19 @@ ac_titan_regmap_set_level(uint32_t level)
    /* Parse overrides before validating too; a colliding override is refused like a bad table. */
    ac_titan_mapovr_parse();
 
+   /* The tables ac_titan_remap_dw() reads, from the same functions the validator checks. */
+   for (uint32_t dw = 0; dw < AC_TITAN_CTX_DWORDS; dw++)
+      ac_titan_ctx_tab[dw] = ac_titan_ctx_dw(dw);
+   for (uint32_t dw = 0; dw < AC_TITAN_SH_DWORDS; dw++)
+      ac_titan_sh_tab[dw] = ac_titan_sh_dw(dw);
+
    /* Refuse rather than half-apply: a colliding table is worse than no remap. */
    if (level > 0 && !ac_titan_regmap_validate()) {
       RADV_LOGI("[XCLIPSE] TITAN regmap REFUSED -- fix the table above; running unmapped");
       ac_titan_regmap_active = false;
       ac_titan_regmap_level = 0;
    }
+   ac_titan_runcheck_on = ac_titan_regmap_active && ac_xclipse_runcheck() != 0;
 }
 
 #include "util/macros.h"
@@ -212,28 +219,85 @@ ac_titan_regmap_set_level(uint32_t level)
  * upstream never writes on GFX10.3 (bit 22 SBB_ENABLE, 23 ENABLE_PING_PONG_BIN_ORDER, 24-25 the
  * flip, 21 DISABLE_NOPCEXPORT_BREAKBATCH_CONDITION; field names from Samsung's gc_10_4_0 sh_mask
  * headers). The 920 values are on: probe/gfx/perfax measures image copies +47%, blits +95%, buffer
- * to image uploads +49%, alpha-tested fill +12% and nothing slower. The 530 values are
+ * to image uploads +49%, alpha-tested fill +12% and nothing slower. Its ZPP is per draw (zpp_max
+ * 3000; the vendor 920 stream has no ZPP). S22U 2026-12-05, interleaved rounds, off -> per draw
+ * (every draw): zpass 0.38 -> 0.25 ms (0.25), perfgame G-buffer 0.31-0.48 -> 0.20-0.21, gdepth 0.70-0.74
+ * -> 0.52-0.54, deferred 0.57-0.64 -> 0.49-0.54, geom unchanged at 1.5 (2.4), pass_small 1.94 -> 1.86,
+ * zrej 2-7% slower, fill_flat and fill_dep unchanged; vktest 25/25, gfx_probe 0-18 same hashes. The cap
+ * from two occluding grids (PERFAX_GEOMN), ZPP on against off by vertices per draw: geom_alu 1944 -30%,
+ * 2400 -16%, 2646 -10%, 2904 -5%, 3174 -2%, 4056 -3%; flat geom costs 2-7% from 2166 up; zonly neutral.
+ * The 530 values are
  * its own: 4/32 states and 1792 prims per batch, PAL's MGfx defaults. Its bins are computed: the
  * 530 has one RB and one TCC, so the upstream formula gives 64x64 for RGBA8 + depth (the vendor's
- * value) and 32x32 for two RGBA16F targets. The 530 row is off: in Fenyx on the A55 it measured neutral
- * (54.9 against 55.4 ms of GPU per frame, same session and spot). */
+ * value) and 32x32 for two RGBA16F targets. The 530 row was off after Fenyx on the A55 measured it
+ * neutral (54.9 against 55.4 ms of GPU per frame); it is on since perfax on an RTL A55 (2026-11-18,
+ * two interleaved rounds): fill_tex 4.1-5.7 -> 2.9-3.0 ms, fill_dep 2.1-2.3 -> 1.43, fill_disc
+ * 1.2-1.9 -> 0.69-0.76, geom 8.0-8.4 -> 5.2-5.5, blit 1.2-1.35 -> 0.74, fill_flat unchanged.
+ * Its ZPP is per draw (zpp_max 4096): perfax zpass 0.94 -> 0.55 ms (vendor 0.56), perfgame G-buffer
+ * 0.76 -> 0.45 (vendor 0.44), deferred 1.36 -> 1.04 (vendor 1.04), geom unchanged at 4.6 (ZPP on every
+ * draw: 7.1). The win needs the occluder in the same batch of 1792 primitives: on two occluding grids
+ * with an expensive shader it halves the time at 1536 vertices per draw and is gone at 6144, while
+ * flat geometry pays 13% there.
+ * The 540 row is the vendor's on the A56 (32x64 bins, 4/32 states, 1792 prims per batch) and is on.
+ * Its CNTL_2 is 0x03e00800 (on TITAN's map CNTL_2 sits at ctx 0x313): the 530's bits plus bit 11
+ * ZPP_ENABLED, the binner's depth pre-pass. ZPP is left out: it takes perfax zpass (8 back-to-front
+ * depth-tested layers) from 0.95 to 0.43 ms but dense geometry from 4.7 to 7.2 ms (the vendor's
+ * 7.4), and neither ZPP_OPTIMIZATION nor an area threshold keeps geometry fast. Opt in with
+ * RADV_XCLIPSE_PBB_CNTL2=03e00800. Against upstream binning, perfax 2026-11-17: fill_disc 1.12 ->
+ * 0.59 ms, fill_dep 1.33 -> 0.89, geom 6.3 -> 5.0, blit 0.95 -> 0.64, zrej 1.68 -> 1.46, fill_tex 3.18 ->
+ * 2.93, msaa 11.0 -> 10.1, fill_flat 0.94 -> 0.98 (the one loss).
+ * The 550 row is the vendor's on the A57 (64x64 bins, 4/32 states, 512 prims per batch, 169
+ * allocations; CNTL_2 with ZPP in the vendor stream, left out as on the 540) and is on. Against
+ * upstream binning, perfax 2026-11-18 (two interleaved rounds): fill_dep 1.17 -> 0.86 ms, fill_disc
+ * 0.89-0.99 -> 0.61, zpass 1.05 -> 0.60-0.64 (the vendor's 0.61 with ZPP), zrej 1.61 -> 1.49,
+ * fill_tex 2.64-2.74 -> 2.44, upload 3.3-3.4 -> 0.86, blit 1.04 -> 0.69, copy 1.4 -> 1.1; geometry
+ * unchanged, fill_flat and pass_small about 5% slower.
+ * The 950 row is the vendor's on the S26 FE (128x128 bins, 4/8 states, 512 prims per batch, 169
+ * allocations; ZPP left out) and is on. Perfax 2026-11-18, three interleaved rounds: fill_tex 0.48
+ * -> 0.42-0.43 ms, fill_dep 0.33 -> 0.24-0.28, fill_disc 0.24 -> 0.18, zpass 0.27 -> 0.19 (vendor
+ * 0.15 with ZPP), blit 0.36 -> 0.16, upload 0.69 -> 0.22; pass_small 2.03 -> 2.13 (vendor 2.54).
+ * Its ZPP is per draw (zpp_max 4096, radv_xclipse_zpp_max): perfax zpass 0.197 -> 0.118 ms (vendor
+ * 0.138), geom unchanged at 0.72 (ZPP on every draw: 1.39, the vendor's 1.39), pass_small 2.13 ->
+ * 2.02, zrej 0.485 -> 0.505.
+ * The 960 row is its vendor's on the S26+ (128x128 bins, 4/32 states, 512 prims per batch, CNTL_2
+ * with ZPP in the vendor stream, left out here as on the 540; ZPP measured neutral on the 960). On:
+ * perfax at 3840x2160, 2026-11-17: zpass 1.23 -> 0.78 ms, copy 1.64 -> 1.28, fill_tex 1.87 -> 1.63,
+ * fill_dep 0.94 -> 0.83, zrej 2.0 -> 1.84, geom 2.8 -> 2.57, nothing slower. OFF by default
+ * (opt in with RADV_XCLIPSE_PBB=1): at 1080p it loses (RTL S26, 2026-12-08, against stock binning):
+ * zpass 0.94 -> 1.28 ms (1.10 with per-draw ZPP; the vendor's own 1.20), upload 0.78 -> 0.96-1.02,
+ * pass_small 1.87 -> 1.97; fill_disc, fill_dep, blit and geom unchanged, no hang in 12 processes.
+ * On fill_disc the vendor disables binning (BINNING_MODE 3); RADV reads the same either way. Both
+ * S26+ incidents of 2026-11-17 (a reboot during vktest/gfx_probe, a hang during the 1080p binner
+ * A/B) ran builds with it on, before mid-IB preemption with register shadowing was turned off.
+ * The 940 row is the vendor's on the S25 FE (64x128 bins, 4/32 states; ZPP per draw here) except for
+ * the batch budget: 512 prims and 169 allocations where the vendor has 1792 and 341. With the vendor's
+ * budget a full-screen mesh of 1.5M vertices per draw costs 2.16 ms against 1.34 without these settings
+ * (the vendor's own driver: 3.62); with 512 it costs 1.32. Perfax 2026-11-18, one run per arm, without
+ * these settings -> with them: zpass 0.48 -> 0.32 ms, fill_disc 0.53 -> 0.30, zonly 1.18 -> 1.14,
+ * perfgame G-buffer 0.26 -> 0.15, gdepth 0.59 -> 0.38, deferred 0.40 -> 0.28. 512 against 1792 at other
+ * mesh sizes: 25k vertices per draw 0.43 against 0.40 ms, 393k 0.84 against 0.76, 885k 1.03 against 1.30. */
 static const struct ac_xclipse_chip ac_xclipse_chips[AC_XCLIPSE_MODEL_COUNT] = {
    /*                       name       codename         titan  rt     ctxinit nopf   pacing unstable */
    [AC_XCLIPSE_NONE]    = {"none",    NULL,            false, true,  false,  false, false, false},
    [AC_XCLIPSE_920]     = {"920",     "VANGOGHLITE",   false, true,  false,  false, true,  false,
-                           {64, 3, 8, 0x03ff0154, 0x00c00000, true}},
+                           {64, 3, 8, 0x03ff0154, 0x00c00000, true, 0, 3000}},
    [AC_XCLIPSE_530]     = {"530",     "TITAN",         true,  false, true,   false, false, false,
-                           {0, 4, 32, 0x06ff0154, 0x03e00000, false}},
-   [AC_XCLIPSE_940]     = {"940",     "MAGELLAN CARL", true,  true,  true,   true,  false, false},
-   [AC_XCLIPSE_540]     = {"540",     "ARIEL",         true,  false, true,   true,  false, false},
+                           {0, 4, 32, 0x06ff0154, 0x03e00000, true, 0, 4096}},
+   [AC_XCLIPSE_940]     = {"940",     "MAGELLAN CARL", true,  true,  true,   true,  false, false,
+                           {64, 4, 32, 0x01ff00a9, 0x03e00000, true, 128, 4096}},
+   [AC_XCLIPSE_540]     = {"540",     "ARIEL",         true,  false, true,   true,  false, false,
+                           {32, 4, 32, 0x06ff0154, 0x03e00000, true, 64}},
    /* The 950's early vsprobe timeouts and the 960's draw timeouts were mid-IB preemption with
     * register shadowing, now off on every Xclipse (see has_kernelq_reg_shadowing). The 950's BVH
     * build hang predates that and is untested since. */
-   [AC_XCLIPSE_950]     = {"950",     "GALILEO",       true,  true,  true,   true,  false, false},
-   [AC_XCLIPSE_960]     = {"960",     "JUNO",          true,  true,  true,   true,  false, false},
+   [AC_XCLIPSE_950]     = {"950",     "GALILEO",       true,  true,  true,   true,  false, false,
+                           {128, 4, 8, 0x01ff00a9, 0x03e00000, true, 0, 4096}},
+   [AC_XCLIPSE_960]     = {"960",     "JUNO",          true,  true,  true,   true,  false, false,
+                           {128, 4, 32, 0x01ff00a9, 0x03e00000, false, 0}},
    /* The 550 is the 540 one generation on: no RT (its vendor driver exposes none), and like the
     * other TITAN-map chips no CP DMA prefetch. */
-   [AC_XCLIPSE_550]     = {"550",     "TRITON",        true,  false, true,   true,  false, false},
+   [AC_XCLIPSE_550]     = {"550",     "TRITON",        true,  false, true,   true,  false, false,
+                           {64, 4, 32, 0x01ff00a9, 0x03e00000, true}},
    [AC_XCLIPSE_UNKNOWN] = {"unknown", NULL,            false, true,  false,  false, false, false},
 };
 
@@ -298,6 +362,33 @@ ac_xclipse_mesh_shaders(const struct radeon_info *info)
    if (info->xclipse_model == AC_XCLIPSE_NONE)
       return true;
    return knob != 0;
+}
+
+/* RADV_XCLIPSE_FMASK / debug.radv_xclipse_fmask: MSAA colour compressed with FMASK + CMASK, as the
+ * vendor does (CB_COLOR0_INFO COMPRESSION, FMASK/CMASK bases at TITAN 0x31c/0x31d, ATTRIB 0x12),
+ * shader reads through the FMASK T# with Xclipse's FMASK formats 96/97. 4x MSAA 1080p (perfax):
+ * 960 1.70 -> 0.91 ms (vendor 0.85), 920 3.88 -> 1.90 ms (vendor 1.80); gfx_probe 19/19 and vktest
+ * unchanged on both (2026-11-17). 940 (two S24 units): 3.16-3.35 -> 1.28-1.30 ms (vendor 1.19-1.23),
+ * gfx_probe 19/19, vktest 25/0, MSAA edge resolves bit-exact with the vendor at 2x/4x. 530 (RTL A55):
+ * 14.07 -> 6.28 ms (vendor 5.63), mse exact. 550 (RTL A57): 9.8-10.3 -> 4.43-4.45 ms (vendor 4.11),
+ * mse 2x/4x hashes = vendor. 950 (RTL S26 FE): 3.03-3.10 -> 0.89-0.90 ms (vendor 0.98), mse = vendor.
+ * On by default on the 530, 550, 920, 940, 950 and 960, the chips
+ * measured; 1 forces it on, 0 off, on any Xclipse. 8x stays hidden:
+ * the CB and texture unit disagree on the 8x 64KB_R_X layout with or without FMASK. */
+bool
+ac_xclipse_fmask(const struct radeon_info *info)
+{
+   static int knob = -2;
+   if (knob == -2) {
+      const char *src;
+      knob = xclipse_knob_int("RADV_XCLIPSE_FMASK", "debug.radv_xclipse_fmask", &src);
+   }
+   if (info->xclipse_model == AC_XCLIPSE_NONE || knob == 0)
+      return false;
+   return knob > 0 || info->xclipse_model == AC_XCLIPSE_530 || info->xclipse_model == AC_XCLIPSE_550 ||
+          info->xclipse_model == AC_XCLIPSE_920 || info->xclipse_model == AC_XCLIPSE_940 ||
+          info->xclipse_model == AC_XCLIPSE_950 ||
+          info->xclipse_model == AC_XCLIPSE_960;
 }
 
 /* RADV_XCLIPSE_SYNC263 / debug.radv_xclipse_sync263: emit barriers the Mesa 26.3 way on Xclipse
@@ -391,6 +482,31 @@ ac_xclipse_texture_filter_opt(void)
       knob = xclipse_knob_int("RADV_XCLIPSE_TFQ", "debug.radv_xclipse_tfq", &src);
    }
    return knob < 0 || knob == 1 ? 0x1f : (unsigned)knob & 0x1f;
+}
+
+/* RADV_XCLIPSE_FILTER3D / debug.radv_xclipse_filter3d: filter single-level 3D textures of the
+ * formats the texture unit samples as nearest in the shader (radv_nir_lower_xclipse_filter.c).
+ * On by default; 0 = hardware sampling only. Read once per process. */
+bool
+ac_xclipse_filter3d(void)
+{
+   static int knob = -2;
+   if (knob == -2) {
+      const char *src;
+      knob = xclipse_knob_int("RADV_XCLIPSE_FILTER3D", "debug.radv_xclipse_filter3d", &src);
+   }
+   return knob != 0;
+}
+
+unsigned
+ac_xclipse_kill(void)
+{
+   static int knob = -2;
+   if (knob == -2) {
+      const char *src;
+      knob = xclipse_knob_hex("RADV_XCLIPSE_KILL", "debug.radv_xclipse_kill", &src);
+   }
+   return knob < 0 ? 0 : (unsigned)knob;
 }
 
 int
@@ -819,6 +935,17 @@ ac_fill_compiler_info(struct radeon_info *info, const struct drm_amdgpu_info_dev
    out->has_mad32 =
       info->gfx_level == GFX9 ? info->family <= CHIP_MI200 : info->gfx_level < GFX10_3;
    out->has_packed_math_16bit = info->gfx_level >= GFX9;
+   /* The 960 issues v_pk_* 16-bit math at well under half the rate of the scalar 16-bit and 32-bit
+    * forms: perfax fill_fma_h (an f16vec4 FMA chain) 0.89 ms packed, 0.74 ms scalar, 0.68 ms for
+    * the same chain in fp32 (RTL S26, 2026-12-08). Its vendor compiles the chain to scalar true16
+    * v_fma_f16 / v_mul_f16 (VK_AMD_shader_info, asic MGFX4) at 0.66 ms.
+    * RADV_XCLIPSE_PK16 / debug.radv_xclipse_pk16: 0 = scalar on any Xclipse, 1 = packed. */
+   {
+      const char *src;
+      const int pk16 = xclipse_knob_int("RADV_XCLIPSE_PK16", "debug.radv_xclipse_pk16", &src);
+      out->scalar_16bit_alu = info->xclipse_model != AC_XCLIPSE_NONE &&
+                              (pk16 >= 0 ? pk16 == 0 : info->xclipse_model == AC_XCLIPSE_960);
+   }
    out->has_accelerated_dot_product =
       info->family == CHIP_VEGA20 ||
       (info->family >= CHIP_MI100 && info->family != CHIP_NAVI10 && info->family != CHIP_GFX1013);
@@ -847,6 +974,14 @@ ac_fill_compiler_info(struct radeon_info *info, const struct drm_amdgpu_info_dev
 
    out->conformant_trunc_coord = device_info &&
                                  device_info->ids_flags & AMDGPU_IDS_FLAGS_CONFORMANT_TRUNC_COORD;
+   /* The 530's kernel sets CONFORMANT_TRUNC_COORD, but its TA does not round the array layer
+    * to nearest-even as that mode promises: every array-texture CTS case failed (2d_array
+    * filtering 0/12 even with nearest, texture_functions *array* 51 fails). Xclipse takes the
+    * legacy path on every model (the 920's kernel already reports 0): the shader rounds the
+    * layer, and only nearest-only samplers set TRUNC_COORD, as the vendor does.
+    */
+   if (info->xclipse_model != AC_XCLIPSE_NONE)
+      out->conformant_trunc_coord = false;
 
    out->has_attr_ring = info->gfx_level >= GFX11;
 

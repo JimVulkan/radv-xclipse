@@ -3938,6 +3938,8 @@ typedef struct nir_loop {
    nir_loop_info *info;
    nir_loop_control control;
    bool partially_unrolled;
+   /* Unrolled by nir_opt_loop_unroll's exact-factor path: never unrolled again. */
+   bool factor_unrolled;
    bool do_while;
 
    /**

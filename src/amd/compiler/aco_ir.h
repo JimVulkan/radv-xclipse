@@ -2308,8 +2308,10 @@ struct DeviceInfo {
    bool has_desc_resource_level = false;
    bool has_vopd = false;
    bool no_delay_alu = false;
+   bool no_trans_use_hazard = false;
    bool no_permlane64 = false;
    bool ldsdir_valu_drain = false;
+   bool vcmpx_exec_war = false;
 
    int32_t scratch_global_offset_min;
    int32_t scratch_global_offset_max;
@@ -2357,6 +2359,10 @@ public:
    /* Xclipse 920 (GFX10_4): the message bus is GFX10.3, so s_sendmsg imm 3 is GS_DONE, not
     * dealloc_vgprs. Never insert dealloc_vgprs. */
    bool gfx10_sendmsg = false;
+   /* Xclipse 920 (GFX10_4): an inline constant in VOP2 v_pk_fmac_f16 reaches the high half as on
+    * GFX10.3 (zero for f16 constants), not replicated as on GFX11, so f16vec2 * 2.0hf computed
+    * only the low half (probe/gfx/glext2 half_float). See vop3_can_use_vop2acc(). */
+   bool gfx10_pk_fmac_inline = false;
    /* Xclipse 920 (GFX10_4): the MIMG address decoder does not implement GFX11 partial NSA, where
     * the last NSA register continues contiguously with the rest of the address. A sample_d with a
     * 2D coordinate has six address operands, so GFX11 would put u,v in one two-register tail --

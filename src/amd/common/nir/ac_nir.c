@@ -121,7 +121,7 @@ void ac_nir_set_options(const struct ac_compiler_info *info, bool use_llvm,
    options->optimize_quad_vote_to_reduce = !use_llvm;
    options->lower_fisnormal = true;
    options->support_16bit_alu = info->gfx_level >= GFX8;
-   options->vectorize_vec2_16bit = info->has_packed_math_16bit;
+   options->vectorize_vec2_16bit = info->has_packed_math_16bit && !info->scalar_16bit_alu;
    options->discard_is_demote = true;
    options->optimize_sample_mask_in = true;
    options->optimize_load_front_face_fsign = true;
@@ -1117,8 +1117,25 @@ max_alu_src_identity_swizzle(const nir_alu_instr *alu, const nir_alu_src *src)
    return max_vector;
 }
 
+static uint8_t
+opt_vectorize_cb(const nir_instr *instr, enum amd_gfx_level gfx_level, bool packed_math);
+
 uint8_t
 ac_nir_opt_vectorize_cb(const nir_instr *instr, const void *data)
+{
+   return opt_vectorize_cb(instr, *(enum amd_gfx_level *)data, true);
+}
+
+/* ac_nir_opt_vectorize_cb without packed 16-bit math (v_pk_*); bitwise ops on packed 8/16-bit
+ * sources, which are single 32-bit instructions, still vectorize. */
+uint8_t
+ac_nir_opt_vectorize_scalar16_cb(const nir_instr *instr, const void *data)
+{
+   return opt_vectorize_cb(instr, *(enum amd_gfx_level *)data, false);
+}
+
+static uint8_t
+opt_vectorize_cb(const nir_instr *instr, enum amd_gfx_level gfx_level, bool packed_math)
 {
    if (instr->type == nir_instr_type_phi) {
       nir_phi_instr *phi = nir_instr_as_phi(instr);
@@ -1132,7 +1149,6 @@ ac_nir_opt_vectorize_cb(const nir_instr *instr, const void *data)
    if (instr->type != nir_instr_type_alu)
       return 0;
 
-   enum amd_gfx_level gfx_level = *(enum amd_gfx_level*)data;
    if (gfx_level < GFX9)
       return 1;
 
@@ -1152,7 +1168,7 @@ ac_nir_opt_vectorize_cb(const nir_instr *instr, const void *data)
    }
 
    const unsigned bit_size = alu->def.bit_size;
-   if (bit_size == 16 && ac_nir_op_supports_packed_math_16bit(alu))
+   if (bit_size == 16 && packed_math && ac_nir_op_supports_packed_math_16bit(alu))
       return 2;
 
    if (bit_size != 8 && bit_size != 16)

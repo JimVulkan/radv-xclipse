@@ -1782,3 +1782,38 @@ radv_meta_nir_build_xclipse_mesh_tasks_cs(void)
 
    return b.shader;
 }
+
+/* Xclipse: expands a linear 96-bit image into its 4-channel copy (radv_image::xclipse_fmt96), one texel
+ * per invocation. Push constants: source va (2 dwords), source row pitch in bytes, alpha bits. */
+nir_shader *
+radv_meta_nir_build_xclipse_fmt96_cs(bool is_1d)
+{
+   const enum glsl_sampler_dim dim = is_1d ? GLSL_SAMPLER_DIM_1D : GLSL_SAMPLER_DIM_2D;
+   const struct glsl_type *img_type = glsl_image_type(dim, false, GLSL_TYPE_UINT);
+   nir_builder b = radv_meta_nir_init_shader(MESA_SHADER_COMPUTE, "meta_xclipse_fmt96_cs");
+   b.shader->info.workgroup_size[0] = 8;
+   b.shader->info.workgroup_size[1] = 8;
+
+   nir_variable *output_img = nir_variable_create(b.shader, nir_var_image, img_type, "out_img");
+   output_img->data.descriptor_set = 0;
+   output_img->data.binding = 0;
+
+   nir_def *id = radv_meta_nir_get_global_ids(&b, 2);
+   nir_def *pc = nir_load_push_constant(&b, 4, 32, nir_imm_int(&b, 0), .range = 16);
+   nir_def *x = nir_channel(&b, id, 0);
+   nir_def *y = nir_channel(&b, id, 1);
+
+   nir_def *va = nir_pack_64_2x32_split(&b, nir_channel(&b, pc, 0), nir_channel(&b, pc, 1));
+   nir_def *offset = nir_iadd(&b, nir_imul(&b, y, nir_channel(&b, pc, 2)), nir_imul_imm(&b, x, 12));
+   nir_def *rgb = nir_load_global(&b, 3, 32, nir_iadd(&b, va, nir_u2u64(&b, offset)), .align_mul = 4,
+                                  .access = ACCESS_NON_WRITEABLE);
+
+   nir_def *value =
+      nir_vec4(&b, nir_channel(&b, rgb, 0), nir_channel(&b, rgb, 1), nir_channel(&b, rgb, 2), nir_channel(&b, pc, 3));
+   nir_def *coord = nir_vec4(&b, x, is_1d ? nir_undef(&b, 1, 32) : y, nir_undef(&b, 1, 32), nir_undef(&b, 1, 32));
+
+   nir_image_deref_store(&b, &nir_build_deref_var(&b, output_img)->def, coord, nir_undef(&b, 1, 32), value,
+                         nir_imm_int(&b, 0), .image_dim = dim, .src_type = nir_type_uint32);
+
+   return b.shader;
+}

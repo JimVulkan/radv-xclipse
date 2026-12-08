@@ -33,6 +33,9 @@ HARDCODED = {
     'PIPE_FORMAT_Z32_UNORM': None,
     'PIPE_FORMAT_Z16_UNORM_S8_UINT': None,
 
+    # Vulkan R4G4_UNORM_PACK8 (sampled and transfer only). The generic mapping below skips 4_4.
+    'PIPE_FORMAT_G4R4_UNORM': hardcoded_format('4_4_UNORM'),
+
     'PIPE_FORMAT_R9G9B9E5_FLOAT': hardcoded_format('5_9_9_9_FLOAT'),
     'PIPE_FORMAT_R11G11B10_FLOAT': hardcoded_format('10_11_11_FLOAT'), # NOTE: full set of int/unorm/etc. exists
 

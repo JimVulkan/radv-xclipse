@@ -3379,3 +3379,11 @@
   block: {width: 1, height: 1, depth: 1}
   channels: [X8, SP8, SP8, SP8]
   swizzles: [W, Z, Y, 1]
+
+# VK_FORMAT_R4G4_UNORM_PACK8: G in bits 0..3, R in bits 4..7.
+- name: G4R4_UNORM
+  layout: plain
+  colorspace: RGB
+  block: {width: 1, height: 1, depth: 1}
+  channels: [UN4, UN4]
+  swizzles: [Y, X, 0, 1]

@@ -103,8 +103,10 @@ __fsign64(uint64_t __a)
    uvec2 a = unpackUint2x32(__a);
    uvec2 retval;
    retval.x = 0u;
-   retval.y = mix((a.y & 0x80000000u) | 0x3FF00000u, 0u, (a.y << 1 | a.x) == 0u);
-   return packUint2x32(retval);
+   /* Zero keeps its sign; NaN gives +0 (SPIR-V allows any of -1, -0, +0, +1). */
+   retval.y = mix((a.y & 0x80000000u) | 0x3FF00000u, a.y, (a.y << 1 | a.x) == 0u);
+   bool is_nan = (a.y & 0x7FFFFFFFu) > 0x7FF00000u || ((a.y & 0x7FFFFFFFu) == 0x7FF00000u && a.x != 0u);
+   return is_nan ? 0ul : packUint2x32(retval);
 }
 
 /* Returns the fraction bits of the double-precision floating-point value `a'.*/
@@ -532,7 +534,7 @@ __roundAndPackFloat64(uint zSign,
          zFrac0, zFrac1, zFrac2, -zExp, zFrac0, zFrac1, zFrac2);
       zExp = 0;
       if (roundNearestEven) {
-         increment = zFrac2 < 0u;
+         increment = int(zFrac2) < 0;
       } else {
          if (zSign != 0u) {
             increment = (FLOAT_ROUNDING_MODE == FLOAT_ROUND_DOWN) &&
@@ -546,7 +548,8 @@ __roundAndPackFloat64(uint zSign,
 
    if (increment) {
       __add64(zFrac0, zFrac1, 0u, 1u, zFrac0, zFrac1);
-      zFrac1 &= ~((zFrac2 + uint(zFrac2 == 0u)) & uint(roundNearestEven));
+      /* softfloat: zSig1 &= ~((zSig2 + zSig2 == 0) & roundNearestEven), a tie test. */
+      zFrac1 &= ~(uint((zFrac2 << 1) == 0u) & uint(roundNearestEven));
    } else {
       zExp = mix(zExp, 0, (zFrac0 | zFrac1) == 0u);
    }
@@ -557,7 +560,7 @@ uint64_t
 __roundAndPackUInt64(uint zSign, uint zFrac0, uint zFrac1, uint zFrac2)
 {
    bool roundNearestEven;
-   bool increment;
+   bool increment = false; /* float to int conversions truncate */
    uint64_t default_nan = 0xFFFFFFFFFFFFFFFFUL;
 
    roundNearestEven = FLOAT_ROUNDING_MODE == FLOAT_ROUND_NEAREST_EVEN;
@@ -589,7 +592,7 @@ int64_t
 __roundAndPackInt64(uint zSign, uint zFrac0, uint zFrac1, uint zFrac2)
 {
    bool roundNearestEven;
-   bool increment;
+   bool increment = false; /* float to int conversions truncate */
    int64_t default_NegNaN = -0x7FFFFFFFFFFFFFFEL;
    int64_t default_PosNaN = 0xFFFFFFFFFFFFFFFFL;
 
@@ -1616,6 +1619,293 @@ __fsqrt64(uint64_t a)
    return __roundAndPackFloat64(0u, zExp, zFrac0, zFrac1, zFrac2);
 }
 
+/* Correctly rounded division: softfloat-2 float64_div (32-bit pieces). */
+uint64_t
+__fdiv64(uint64_t a, uint64_t b)
+{
+   uint zFrac0 = 0u;
+   uint zFrac1 = 0u;
+   uint zFrac2 = 0u;
+   uint rem0 = 0u;
+   uint rem1 = 0u;
+   uint rem2 = 0u;
+   uint rem3 = 0u;
+   uint term0 = 0u;
+   uint term1 = 0u;
+   uint term2 = 0u;
+   uint term3 = 0u;
+   uint more1 = 0u;
+   uint64_t default_nan = 0xFFFFFFFFFFFFFFFFUL;
+
+   uint aFracLo = __extractFloat64FracLo(a);
+   uint aFracHi = __extractFloat64FracHi(a);
+   uint bFracLo = __extractFloat64FracLo(b);
+   uint bFracHi = __extractFloat64FracHi(b);
+   int aExp = __extractFloat64Exp(a);
+   int bExp = __extractFloat64Exp(b);
+   uint zSign = __extractFloat64Sign(a) ^ __extractFloat64Sign(b);
+
+   if (aExp == 0x7FF) {
+      if ((aFracHi | aFracLo) != 0u)
+         return __propagateFloat64NaN(a, b);
+      if (bExp == 0x7FF) {
+         if ((bFracHi | bFracLo) != 0u)
+            return __propagateFloat64NaN(a, b);
+         return default_nan;
+      }
+      return __packFloat64(zSign, 0x7FF, 0u, 0u);
+   }
+   if (bExp == 0x7FF) {
+      if ((bFracHi | bFracLo) != 0u)
+         return __propagateFloat64NaN(a, b);
+      return __packFloat64(zSign, 0, 0u, 0u);
+   }
+   if (bExp == 0) {
+      if ((bFracHi | bFracLo) == 0u) {
+         if ((uint(aExp) | aFracHi | aFracLo) == 0u)
+            return default_nan;
+         return __packFloat64(zSign, 0x7FF, 0u, 0u);
+      }
+      __normalizeFloat64Subnormal(bFracHi, bFracLo, bExp, bFracHi, bFracLo);
+   }
+   if (aExp == 0) {
+      if ((aFracHi | aFracLo) == 0u)
+         return __packFloat64(zSign, 0, 0u, 0u);
+      __normalizeFloat64Subnormal(aFracHi, aFracLo, aExp, aFracHi, aFracLo);
+   }
+   int zExp = aExp - bExp + 0x3FD;
+   __shortShift64Left(aFracHi | 0x00100000u, aFracLo, 11, aFracHi, aFracLo);
+   __shortShift64Left(bFracHi | 0x00100000u, bFracLo, 11, bFracHi, bFracLo);
+   if (bFracHi < aFracHi || (bFracHi == aFracHi && bFracLo <= aFracLo)) {
+      aFracLo = (aFracHi << 31) | (aFracLo >> 1);
+      aFracHi >>= 1;
+      ++zExp;
+   }
+   zFrac0 = __estimateDiv64To32(aFracHi, aFracLo, bFracHi);
+   /* mul64By32To96(b, zFrac0) */
+   umulExtended(bFracLo, zFrac0, term1, term2);
+   umulExtended(bFracHi, zFrac0, term0, more1);
+   __add64(term0, more1, 0u, term1, term0, term1);
+   __sub96(aFracHi, aFracLo, 0u, term0, term1, term2, rem0, rem1, rem2);
+   while (int(rem0) < 0) {
+      --zFrac0;
+      __add96(rem0, rem1, rem2, 0u, bFracHi, bFracLo, rem0, rem1, rem2);
+   }
+   zFrac1 = __estimateDiv64To32(rem1, rem2, bFracHi);
+   if ((zFrac1 & 0x3FFu) <= 4u) {
+      umulExtended(bFracLo, zFrac1, term2, term3);
+      umulExtended(bFracHi, zFrac1, term1, more1);
+      __add64(term1, more1, 0u, term2, term1, term2);
+      __sub96(rem1, rem2, 0u, term1, term2, term3, rem1, rem2, rem3);
+      while (int(rem1) < 0) {
+         --zFrac1;
+         __add96(rem1, rem2, rem3, 0u, bFracHi, bFracLo, rem1, rem2, rem3);
+      }
+      zFrac1 |= uint((rem1 | rem2 | rem3) != 0u);
+   }
+   __shift64ExtraRightJamming(zFrac0, zFrac1, 0u, 11, zFrac0, zFrac1, zFrac2);
+   return __roundAndPackFloat64(zSign, zExp, zFrac0, zFrac1, zFrac2);
+}
+
+int
+__msb64(uint64_t a)
+{
+   uvec2 v = unpackUint2x32(a);
+   return v.y != 0u ? 32 + findMSB(v.y) : findMSB(v.x);
+}
+
+int
+__msb128(uint64_t hi, uint64_t lo)
+{
+   return hi != 0ul ? 64 + __msb64(hi) : __msb64(lo);
+}
+
+/* (hi, lo) << n for 0 <= n < 128; bits shifted off are lost. */
+void
+__shl128(uint64_t hi, uint64_t lo, int n, out uint64_t zhi, out uint64_t zlo)
+{
+   if (n == 0) {
+      zhi = hi;
+      zlo = lo;
+   } else if (n < 64) {
+      zhi = (hi << n) | (lo >> (64 - n));
+      zlo = lo << n;
+   } else {
+      zhi = lo << (n - 64);
+      zlo = 0ul;
+   }
+}
+
+/* (hi, lo) >> n for n >= 0; any bit shifted off is ORed into bit 0. */
+void
+__shr128jam(uint64_t hi, uint64_t lo, int n, out uint64_t zhi, out uint64_t zlo)
+{
+   if (n == 0) {
+      zhi = hi;
+      zlo = lo;
+   } else if (n < 64) {
+      zlo = (lo >> n) | (hi << (64 - n)) | uint64_t((lo << (64 - n)) != 0ul);
+      zhi = hi >> n;
+   } else if (n == 64) {
+      zlo = hi | uint64_t(lo != 0ul);
+      zhi = 0ul;
+   } else if (n < 128) {
+      zlo = (hi >> (n - 64)) | uint64_t(((hi << (128 - n)) | lo) != 0ul);
+      zhi = 0ul;
+   } else {
+      zlo = uint64_t((hi | lo) != 0ul);
+      zhi = 0ul;
+   }
+}
+
+/* Full 106-bit product of two significands below 2^53. */
+void
+__mul53(uint64_t a, uint64_t b, out uint64_t zhi, out uint64_t zlo)
+{
+   uint aL = uint(a), aH = uint(a >> 32), bL = uint(b), bH = uint(b >> 32);
+   uint h0, l0, h1, l1, h2, l2, h3, l3;
+   umulExtended(aL, bL, h0, l0);
+   umulExtended(aH, bL, h1, l1);
+   umulExtended(aL, bH, h2, l2);
+   umulExtended(aH, bH, h3, l3);
+   uint64_t p0 = packUint2x32(uvec2(l0, h0));
+   uint64_t mid = packUint2x32(uvec2(l1, h1)) + packUint2x32(uvec2(l2, h2));
+   zlo = p0 + (mid << 32);
+   zhi = packUint2x32(uvec2(l3, h3)) + (mid >> 32) + uint64_t(zlo < p0);
+}
+
+/* Fused multiply-add: a * b + c with a single rounding (round to nearest even). */
+uint64_t
+__ffma64(uint64_t a, uint64_t b, uint64_t c)
+{
+   const uint64_t SIGN = 0x8000000000000000ul;
+   const uint64_t ABS = 0x7FFFFFFFFFFFFFFFul;
+   const uint64_t FRAC = 0x000FFFFFFFFFFFFFul;
+   const uint64_t IMPL = 0x0010000000000000ul;
+   const uint64_t QUIET = 0x0008000000000000ul;
+
+   int eA = int(uint(a >> 52) & 0x7FFu);
+   int eB = int(uint(b >> 52) & 0x7FFu);
+   int eC = int(uint(c >> 52) & 0x7FFu);
+   uint64_t sA = a & FRAC, sB = b & FRAC, sC = c & FRAC;
+   uint64_t signP = (a ^ b) & SIGN, signC = c & SIGN;
+
+   if (eA == 0x7FF && sA != 0ul)
+      return a | QUIET;
+   if (eB == 0x7FF && sB != 0ul)
+      return b | QUIET;
+   if (eC == 0x7FF && sC != 0ul)
+      return c | QUIET;
+
+   bool zeroA = (a & ABS) == 0ul, zeroB = (b & ABS) == 0ul, zeroC = (c & ABS) == 0ul;
+   if (eA == 0x7FF || eB == 0x7FF) {
+      if (zeroA || zeroB || (eC == 0x7FF && signC != signP))
+         return 0x7FF8000000000000ul;
+      return signP | 0x7FF0000000000000ul;
+   }
+   if (eC == 0x7FF)
+      return c;
+   if (zeroA || zeroB) {
+      /* Exact zero product: x + c, and +0 for a sum of unlike zeros. */
+      if (zeroC && signP != signC)
+         return 0ul;
+      return zeroC ? signP : c;
+   }
+   if (zeroC)
+      return __fmul64(a, b);
+
+   if (eA == 0) {
+      int sh = 52 - __msb64(sA);
+      sA <<= sh;
+      eA = 1 - sh;
+   } else {
+      sA |= IMPL;
+   }
+   if (eB == 0) {
+      int sh = 52 - __msb64(sB);
+      sB <<= sh;
+      eB = 1 - sh;
+   } else {
+      sB |= IMPL;
+   }
+   if (eC == 0) {
+      int sh = 52 - __msb64(sC);
+      sC <<= sh;
+      eC = 1 - sh;
+   } else {
+      sC |= IMPL;
+   }
+
+   /* Both terms as 128-bit values with the top bit at 125, value = X * 2^e. */
+   uint64_t pH, pL;
+   __mul53(sA, sB, pH, pL);
+   int shP = 125 - __msb128(pH, pL);
+   __shl128(pH, pL, shP, pH, pL);
+   int eP = eA + eB - 2150 - shP;
+   uint64_t cH = sC << 9, cL = 0ul;
+   int eCv = eC - 1075 - 73;
+
+   int e;
+   int d = eP - eCv;
+   if (d >= 0) {
+      __shr128jam(cH, cL, d > 200 ? 200 : d, cH, cL);
+      e = eP;
+   } else {
+      __shr128jam(pH, pL, -d > 200 ? 200 : -d, pH, pL);
+      e = eCv;
+   }
+
+   uint64_t zH, zL, zSign;
+   if (signP == signC) {
+      zL = pL + cL;
+      zH = pH + cH + uint64_t(zL < pL);
+      zSign = signP;
+   } else if (pH > cH || (pH == cH && pL >= cL)) {
+      zL = pL - cL;
+      zH = pH - cH - uint64_t(pL < cL);
+      zSign = signP;
+   } else {
+      zL = cL - pL;
+      zH = cH - pH - uint64_t(cL < pL);
+      zSign = signC;
+   }
+   if ((zH | zL) == 0ul)
+      return 0ul;
+
+   /* Top bit to bit 84: 53 significand bits above 32 rounding bits. */
+   int m = __msb128(zH, zL);
+   if (m > 84)
+      __shr128jam(zH, zL, m - 84, zH, zL);
+   else
+      __shl128(zH, zL, 84 - m, zH, zL);
+   return __roundAndPackFloat64(uint(zSign >> 32), m + e + 1022, uint(zH), uint(zL >> 32), uint(zL));
+}
+
+/* Conversion to float rounding toward zero: round to nearest, then step back toward zero if
+ * that went past the input. */
+float
+__fp64_to_fp32_rtz(uint64_t a)
+{
+   float r = __fp64_to_fp32(a);
+   if (__is_nan(a))
+      return r;
+   uint64_t mag = a & 0x7FFFFFFFFFFFFFFFul;
+   if ((__fp32_to_fp64(r) & 0x7FFFFFFFFFFFFFFFul) > mag)
+      r = uintBitsToFloat(floatBitsToUint(r) - 1u);
+   return r;
+}
+
+/* Conversion to float rounding to odd. Rounding the result again to a format at least two bits
+ * narrower (half) gives the correctly rounded result of a direct conversion. */
+float
+__fp64_to_fp32_rto(uint64_t a)
+{
+   float r = __fp64_to_fp32_rtz(a);
+   if (!__is_nan(a) && (__fp32_to_fp64(r) & 0x7FFFFFFFFFFFFFFFul) != (a & 0x7FFFFFFFFFFFFFFFul))
+      r = uintBitsToFloat(floatBitsToUint(r) | 1u);
+   return r;
+}
+
 uint64_t
 __ftrunc64(uint64_t __a)
 {
@@ -1631,8 +1921,9 @@ __ftrunc64(uint64_t __a)
    zLo = maskLo & a.x;
    zHi = maskHi & a.y;
 
+   /* |a| < 1 truncates to a zero of a's sign. */
    zLo = mix(zLo, 0u, unbiasedExp < 0);
-   zHi = mix(zHi, 0u, unbiasedExp < 0);
+   zHi = mix(zHi, a.y & 0x80000000u, unbiasedExp < 0);
    zLo = mix(zLo, a.x, unbiasedExp > 52);
    zHi = mix(zHi, a.y, unbiasedExp > 52);
    return packUint2x32(uvec2(zLo, zHi));
@@ -1673,21 +1964,16 @@ __fround64(uint64_t __a)
 
    if (unbiasedExp < 20) {
       if (unbiasedExp < 0) {
-         if ((aHi & 0x80000000u) != 0u && aLo == 0u) {
-            return 0ul;
-         }
-         aHi &= 0x80000000u;
-         if ((a.y & 0x000FFFFFu) == 0u && a.x == 0u) {
-            aLo = 0u;
-            return packUint2x32(uvec2(aLo, aHi));
-         }
-         aHi = mix(aHi, (aHi | 0x3FF00000u), unbiasedExp == -1);
+         /* |a| < 1: +-1 when |a| > 0.5, else a zero of a's sign (0.5 ties to even). */
+         bool above_half = unbiasedExp == -1 && ((a.y & 0x000FFFFFu) | a.x) != 0u;
+         aHi = (aHi & 0x80000000u) | mix(0u, 0x3FF00000u, above_half);
          aLo = 0u;
       } else {
+         /* An exact tie needs the low word to be zero too. */
          uint maskExp = 0x000FFFFFu >> unbiasedExp;
          uint lastBit = maskExp + 1;
          aHi += 0x00080000u >> unbiasedExp;
-         if ((aHi & maskExp) == 0u)
+         if ((aHi & maskExp) == 0u && aLo == 0u)
             aHi &= ~lastBit;
          aHi &= ~maskExp;
          aLo = 0u;
@@ -1702,6 +1988,14 @@ __fround64(uint64_t __a)
       if(tmp < aLo)
          aHi += 1u;
       aLo = tmp;
+      /* An exact tie rounds to even: clear the integer LSB (aHi bit 0 when it is the
+       * first bit above the low word). */
+      if ((aLo & maskExp) == 0u) {
+         if (unbiasedExp == 20)
+            aHi &= ~1u;
+         else
+            aLo &= ~(1u << (52 - unbiasedExp));
+      }
       aLo &= ~maskExp;
    }
 

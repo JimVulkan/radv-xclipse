@@ -927,6 +927,14 @@ gather_shader_info_fs(enum amd_gfx_level gfx_level, const nir_shader *nir,
           BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_Z) ||
           BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_W_RCP) ||
           BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_PIXEL_COORD));
+
+      info->ps.xclipse_vrs_safe =
+         !info->ps.force_disable_vrs && !info->ps.can_discard && !info->ps.writes_z && !info->ps.writes_stencil &&
+         !info->ps.writes_sample_mask && !nir->info.writes_memory && !nir->info.fs.uses_fbfetch_output &&
+         !BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_XY) &&
+         !BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_Z) &&
+         !BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_FRAG_COORD_W_RCP) &&
+         !BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_PIXEL_COORD);
    }
 }
 

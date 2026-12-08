@@ -12,6 +12,7 @@
 #define RADV_SHADER_H
 
 #include "util/mesa-blake3.h"
+#include "util/simple_mtx.h"
 #include "util/shader_stats.h"
 #include "util/u_math.h"
 #include "vulkan/vulkan.h"
@@ -546,6 +547,12 @@ struct radv_shader_dma_submission {
    uint64_t seq;
 };
 
+/* The float64.glsl software library, built on first use (see radv_lower_soft_fp64). */
+struct radv_softfp64 {
+   simple_mtx_t lock;
+   struct nir_shader *nir;
+};
+
 struct radv_compiler_info {
    /* Hardware info */
    const struct ac_compiler_info *ac;
@@ -563,7 +570,14 @@ struct radv_compiler_info {
       /* GFX11 NGG geometry (TITAN: Xclipse 530 and 940): NGG for every pre-rasterization stage,
        * streamout included (the GFX11 GS-register scheme), since the legacy path draws nothing. */
       uint32_t gfx11_ngg : 1;
-      uint32_t padding : 12;
+      /* s_delay_alu is safe and wanted (Xclipse 540: the vendor emits it; see radv_shader.c). */
+      uint32_t delay_alu : 1;
+      /* More than one shader array (Xclipse 940/950/960): GLC alone is shader-array scope, so
+       * device-scope loads in app shaders need DLC as well (see radv_xclipse_app_dlc). */
+      uint32_t multi_sa_dlc : 1;
+      /* Taken loop branches are expensive (Xclipse 530): unroll exact-trip-count loops by a factor. */
+      uint32_t unroll_loops : 1;
+      uint32_t padding : 9;
    } hw;
 
    /* Misc values included as part of the cache key */
@@ -606,7 +620,18 @@ struct radv_compiler_info {
       uint32_t gfx10_descriptor_alias_robust : 1;
       uint32_t nir_debug_info : 1;
       uint32_t use_elf : 1;
-      uint32_t padding : 24;
+      /* f64 ALU instructions hang the Xclipse 920 (no DP unit); lower f64 math to integer code. */
+      uint32_t soft_fp64 : 1;
+      /* The Xclipse 920 ignores the descriptor MIN_LOD: apply the image view minLod in the shader. */
+      uint32_t xclipse_minlod_emul : 1;
+      /* The Xclipse 920 _cl sample variants return garbage: lower nir_tex_src_min_lod without them. */
+      uint32_t xclipse_lower_min_lod : 1;
+      /* The Xclipse 920 ignores the sampler FILTER_MODE on most colour formats: emulate MIN/MAX. */
+      uint32_t xclipse_minmax_emul : 1;
+      /* Xclipse: filter single-level 3D textures of nearest-only formats in the shader
+       * (radv_nir_lower_xclipse_filter.c, debug.radv_xclipse_filter3d). */
+      uint32_t xclipse_filter3d : 1;
+      uint32_t padding : 19;
 
       int32_t force_aniso;
 
@@ -644,6 +669,9 @@ struct radv_compiler_info {
    } debug;
 
    struct radv_rra_trace_data *rra_trace;
+
+   /* Non-NULL when key.soft_fp64 is set. */
+   struct radv_softfp64 *softfp64;
 
    /* Cache */
    bool cache_disabled;

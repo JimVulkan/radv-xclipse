@@ -1927,6 +1927,10 @@ system_value("rt_conversion_pan", 1, indices=[BASE, SRC_TYPE], bit_sizes=[32])
 # Loads the sample position array on Bifrost, in a packed Arm-specific format
 system_value("sample_positions_pan", 1, bit_sizes=[64])
 
+# Bifrost bindless textures (BASE 0) or images (BASE 1): address of the table of
+# their sizes, 32 bytes per handle (gallium panfrost).
+system_value("bindless_info_pan", 1, indices=[BASE], bit_sizes=[64])
+
 # In a fragment shader, is the framebuffer single-sampled? 0/~0 bool
 system_value("multisampled_pan", 1, bit_sizes=[32])
 

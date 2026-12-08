@@ -81,6 +81,11 @@ struct radv_image {
    struct radv_image *xclipse_bc6h_alt;
    VkDeviceMemory xclipse_bc6h_alt_mem;
    VkFormat xclipse_bc6h_alt_format;
+   /* Xclipse: the texture unit reads a linear 96-bit (R32G32B32) image as zero. A sampleable one gets
+    * a hidden linear R32G32B32A32 image that its sampled views read instead; GPU copies and clears
+    * into the image, host image copies and host-write barriers refresh it (radv_xclipse_fmt96_*). */
+   struct radv_image *xclipse_fmt96;
+   VkDeviceMemory xclipse_fmt96_mem;
    struct radv_image_plane planes[0];
 };
 
@@ -406,6 +411,41 @@ radv_image_get_iterate256(const struct radv_device *device, struct radv_image *i
    return pdev->info.gfx_level >= GFX10 && radv_image_is_tc_compat_htile(image) && image->vk.samples > 1;
 }
 
+/* The 4-channel format the hidden image of a linear 96-bit image is stored in (radv_image::xclipse_fmt96). */
+static inline VkFormat
+radv_xclipse_fmt96_format(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_R32G32B32_SFLOAT:
+      return VK_FORMAT_R32G32B32A32_SFLOAT;
+   case VK_FORMAT_R32G32B32_UINT:
+      return VK_FORMAT_R32G32B32A32_UINT;
+   case VK_FORMAT_R32G32B32_SINT:
+      return VK_FORMAT_R32G32B32A32_SINT;
+   default:
+      return VK_FORMAT_UNDEFINED;
+   }
+}
+
+/* The alpha the hidden image stores: 1 in the format's own type. */
+static inline uint32_t
+radv_xclipse_fmt96_alpha(VkFormat format)
+{
+   return format == VK_FORMAT_R32G32B32_SFLOAT ? 0x3f800000u : 1u;
+}
+
+/* Row pitch in bytes of the image's level 0 (linear images only). */
+static inline uint32_t
+radv_xclipse_linear_row_pitch(const struct radv_image *image)
+{
+   const struct radeon_surf *surf = &image->planes[0].surface;
+   /* surf_pitch counts 32-bit components for 96-bit formats. */
+   return surf->u.gfx9.surf_pitch * (surf->bpe == 12 ? 4 : surf->bpe);
+}
+
+/* CPU refresh of radv_image::xclipse_fmt96 from the image, for host image copies. */
+void radv_xclipse_fmt96_host_refresh(struct radv_image *image);
+
 bool radv_are_formats_dcc_compatible(const struct radv_physical_device *pdev, const void *pNext, VkFormat format,
                                      VkImageCreateFlags2KHR flags, bool *sign_reinterpret);
 
@@ -474,5 +514,9 @@ bool radv_image_is_renderable(const struct radv_physical_device *pdev, const str
 
 bool radv_image_is_l2_coherent(const struct radv_device *device, const struct radv_image *image,
                                const VkImageSubresourceRange *range);
+
+/* Xclipse BCn census (debug.radv_xclipse_log >= 1, tag RADV_BCC): one logcat line per distinct key,
+ * for the ways an app creates, views, binds and copies emulated BCn images. Diagnostics only. */
+void radv_xclipse_bc_census(uint64_t key, const char *fmt, ...);
 
 #endif /* RADV_IMAGE_H */

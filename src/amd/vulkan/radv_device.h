@@ -183,6 +183,9 @@ struct radv_device {
    struct radeon_winsys_bo *gfx_init;
    struct radeon_winsys_bo *zero_bo;
 
+   /* Xclipse: device-global shader query counters, used in place of GDS. */
+   struct radeon_winsys_bo *shader_query_bo;
+
    struct radeon_winsys_bo *trace_bo;
    struct radv_trace_data *trace_data;
 

@@ -371,13 +371,22 @@ ac_build_gfx10_fmask_descriptor(const enum amd_gfx_level gfx_level, const struct
    }
 #undef FMASK
 
+   /* Xclipse: the texture unit takes GFX11 descriptors, where the GFX10 FMASK numbers select ASTC
+    * formats. Its FMASK formats sit in a gap of the GFX11 table: 96 = FMASK8_S2_F2, 97 =
+    * FMASK8_S4_F4 (the vendor's resolve shader descriptors on the 960; paulowesll/mesa ae76ee19c21).
+    * RESOURCE_LEVEL is a GFX10 field and stays 0, as the vendor has it. */
+   if (state->xclipse_format) {
+      assert(format == V_008F0C_GFX10_FORMAT_FMASK8_S2_F2 || format == V_008F0C_GFX10_FORMAT_FMASK8_S4_F4);
+      format = format == V_008F0C_GFX10_FORMAT_FMASK8_S2_F2 ? 96 : 97;
+   }
+
    desc[0] = (va >> 8) | surf->fmask_tile_swizzle;
    desc[1] = S_00A004_BASE_ADDRESS_HI(va >> 40) |
              S_00A004_FORMAT_GFX10(format) |
              S_00A004_WIDTH_LO(state->width - 1);
    desc[2] = S_00A008_WIDTH_HI((state->width - 1) >> 2) |
              S_00A008_HEIGHT(state->height - 1) |
-             S_00A008_RESOURCE_LEVEL(1);
+             S_00A008_RESOURCE_LEVEL(!state->xclipse_format);
    desc[3] = S_00A00C_DST_SEL_X(V_008F1C_SQ_SEL_X) |
              S_00A00C_DST_SEL_Y(V_008F1C_SQ_SEL_X) |
              S_00A00C_DST_SEL_Z(V_008F1C_SQ_SEL_X) |
@@ -646,9 +655,32 @@ ac_build_gfx10_texture_descriptor(const struct radeon_info *info, const struct a
     * 64x64 and 32x32 with mips filter exactly, 257x257, 260x252, 256x300, 512x64, 128x1024 and
     * single-level 256x256 and 128x128 take the optimised path). With these the sampled values are
     * the vendor's on both sides of the limit, and large textures cost what they cost there:
-    * trilinear 8-tap +23%, 8x anisotropic +46% on the 920. */
-   unsigned perf_mod = 4;
-   if (info->xclipse_model != AC_XCLIPSE_NONE && ac_xclipse_texture_filter_opt() &&
+    * trilinear 8-tap +23%, 8x anisotropic +46% on the 920.
+    * The 540's vendor uses 7 where the 920's uses 4 (desc_dump on the A56, 2026-11-17); with 7 the
+    * samples are the vendor's and perfax fill_tex goes 2.92 -> 2.27 ms, 8x anisotropic 12.9 -> 9.7
+    * (vendor 9.7). The 940's vendor uses 7 too (desc_dump on the S24, 2026-11-18): 8x anisotropic
+    * 3.74 -> 2.96 ms (vendor 2.97), fill_tex 0.60 -> 0.53. The 530's vendor uses 7 as well (A55): with
+    * 4, 1024x1024 anisotropic samples (probe/gfx/texfx, TEXFX_DIM=1024) were up to 61 LSB from the
+    * vendor's, with 7 within 2 LSB. */
+   unsigned perf_mod = info->xclipse_model == AC_XCLIPSE_530 || info->xclipse_model == AC_XCLIPSE_540 ||
+                             info->xclipse_model == AC_XCLIPSE_550 || info->xclipse_model == AC_XCLIPSE_940 ||
+                             info->xclipse_model == AC_XCLIPSE_950 ||
+                             info->xclipse_model == AC_XCLIPSE_960
+                          ? 7
+                          : 4;
+   if (info->xclipse_model != AC_XCLIPSE_NONE) {
+      /* RADV_XCLIPSE_PERFMOD=0..7: PERF_MOD for the textures that do not take the exact path (A/B). */
+      static int pm = -2;
+      if (pm == -2) {
+         const char *e = getenv("RADV_XCLIPSE_PERFMOD");
+         pm = e && e[0] ? atoi(e) & 7 : -1;
+      }
+      if (pm >= 0)
+         perf_mod = pm;
+   }
+   if (info->xclipse_model != AC_XCLIPSE_NONE && (ac_xclipse_kill() & AC_XCLIPSE_KILL_PERF_MOD))
+      perf_mod = 4;
+   else if (info->xclipse_model != AC_XCLIPSE_NONE && ac_xclipse_texture_filter_opt() &&
        state->num_levels > 1 && state->width <= 256 && state->height <= 256)
       perf_mod = 0;
 

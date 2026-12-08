@@ -79,6 +79,21 @@ get_nir_options_for_stage(struct radv_compiler_info *compiler_info, mesa_shader_
    }
    options->max_unroll_iterations = 32;
    options->max_unroll_iterations_aggressive = 128;
+   /* Xclipse 530: every taken loop branch costs about as much as two dependent FMAs, so a loop with a
+    * small body runs far below the ALU rate (perfax cs_calu, 256 iterations of 2 dependent FMAs:
+    * 2.33 ms, the same loop written 4 times per iteration 1.67 ms, vendor 1.68 ms). The vendor's
+    * compiler unrolls such loops; unroll the ones with an exact trip count by 2, 4 or 8. The 920
+    * runs both forms at the same speed (1.11 / 1.10 ms). RADV_XCLIPSE_UNROLL=<max cost> overrides,
+    * 0 turns it off. */
+   {
+      static int unroll_cost = -2;
+      if (unroll_cost == -2) {
+         const char *e = getenv("RADV_XCLIPSE_UNROLL");
+         unroll_cost = e && e[0] ? atoi(e) : -1;
+      }
+      options->loop_unroll_factor_max_cost =
+         unroll_cost >= 0 ? unroll_cost : (compiler_info->hw.unroll_loops ? 64 : 0);
+   }
    options->lower_doubles_options = nir_lower_drcp | nir_lower_dsqrt | nir_lower_drsq | nir_lower_ddiv;
    options->frag_coord_form = nir_frag_coord_xy_z_w_separate | nir_frag_coord_use_w_rcp;
    options->io_options |= nir_io_mediump_is_32bit | nir_io_radv_intrinsic_component_workaround;
@@ -113,7 +128,16 @@ vectorize_vec2_16bit(const nir_instr *instr, const void *_)
    }
 
    const unsigned bit_size = alu->def.bit_size;
+   /* data: the shader's compiler options; vectorize_vec2_16bit is off where packed math is slow. */
+   const nir_shader_compiler_options *options = _;
+   if (bit_size == 16 && options && !options->vectorize_vec2_16bit)
+      return 1;
    if (bit_size == 16)
+      return 2;
+   /* Keep 16 -> 32 conversions at the width of their 16-bit source: scalarized, they hide
+    * f2fmp(f2f32(a@16)) behind a vec of scalars, the fold misses, and the late mediump rules
+    * then move whole RelaxedPrecision chains back to 32 bits. */
+   if (bit_size == 32 && nir_op_infos[alu->op].num_inputs == 1 && nir_src_bit_size(alu->src[0].src) == 16)
       return 2;
    else if (bit_size == 8)
       return 4;
@@ -186,7 +210,7 @@ radv_optimize_nir(struct nir_shader *shader, bool optimize_conservatively)
 {
    bool progress;
 
-   NIR_PASS(_, shader, nir_lower_alu_width, vectorize_vec2_16bit, NULL);
+   NIR_PASS(_, shader, nir_lower_alu_width, vectorize_vec2_16bit, shader->options);
    NIR_PASS(_, shader, nir_opt_fp_math_ctrl);
 
    struct set *skip = _mesa_pointer_set_create(NULL);
@@ -483,13 +507,353 @@ ycbcr_conversion_lookup(const void *data, uint32_t set, uint32_t binding, uint32
    }
 }
 
-static bool
-radv_xclipse_f2f16_rtz(nir_builder *b, nir_alu_instr *alu, UNUSED void *data)
+/* Software fp64 for the Xclipse 920.
+ *
+ * Every f64 VALU instruction hangs the wave on this chip (probe/gfx/f64ops: v_cvt_f64_f32,
+ * v_add/mul/fma_f64, v_cmp_*_f64, floor/fract/trunc/rndne, conversions, in wave32 and wave64;
+ * dEQP-VK.compute.pipeline.basic.float64_isnan_isinf hit the same reset), which is why the
+ * vendor driver hides shaderFloat64. Doubles stay in 64-bit integer registers and the math runs
+ * on the integer ALU through src/compiler/glsl/float64.glsl (add, mul, div and sqrt correctly
+ * rounded). What needs no DP instruction stays in hardware: abs/neg are bit ops, and loads,
+ * stores, moves, selects and phis are plain 64-bit data.
+ */
+#include "float64_spv.h"
+#include "nir/nir_softfloat.h"
+
+static nir_shader *
+radv_get_softfp64_library(const struct radv_compiler_info *compiler_info)
 {
-   if (alu->op != nir_op_f2f16 || nir_src_bit_size(alu->src[0].src) != 32)
+   struct radv_softfp64 *s = compiler_info->softfp64;
+
+   simple_mtx_lock(&s->lock);
+   if (!s->nir) {
+      const struct spirv_capabilities caps = {
+         .Addresses = true,
+         .Float64 = true,
+         .Int8 = true,
+         .Int16 = true,
+         .Int64 = true,
+         .Shader = true,
+      };
+      const struct spirv_to_nir_options spirv_options = {
+         .capabilities = &caps,
+         .environment = NIR_SPIRV_VULKAN,
+         .create_library = true,
+      };
+      nir_shader *nir = spirv_to_nir(float64_spv_source, ARRAY_SIZE(float64_spv_source), NULL, MESA_SHADER_COMPUTE,
+                                     "main", &spirv_options, &compiler_info->nir_options[MESA_SHADER_COMPUTE]);
+      if (nir) {
+         NIR_PASS(_, nir, nir_lower_variable_initializers, nir_var_function_temp);
+         NIR_PASS(_, nir, nir_lower_returns);
+         NIR_PASS(_, nir, nir_inline_functions);
+         NIR_PASS(_, nir, nir_opt_deref);
+         NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+         nir_sweep(nir);
+      }
+      s->nir = nir;
+   }
+   simple_mtx_unlock(&s->lock);
+
+   return s->nir;
+}
+
+/* True for an ALU instruction that reads or writes a 64-bit float. */
+static bool
+radv_alu_is_fp64(const nir_alu_instr *alu)
+{
+   const nir_op_info *info = &nir_op_infos[alu->op];
+
+   if (nir_alu_type_get_base_type(info->output_type) == nir_type_float && alu->def.bit_size == 64)
+      return true;
+   for (unsigned i = 0; i < info->num_inputs; i++) {
+      if (nir_alu_type_get_base_type(info->input_types[i]) == nir_type_float &&
+          nir_src_bit_size(alu->src[i].src) == 64)
+         return true;
+   }
+   return false;
+}
+
+static bool
+radv_instr_is_fp64_alu(const nir_instr *instr, const void *data)
+{
+   return instr->type == nir_instr_type_alu && radv_alu_is_fp64(nir_instr_as_alu(instr));
+}
+
+static bool
+radv_shader_has_fp64(nir_shader *nir)
+{
+   nir_foreach_function_impl (impl, nir) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (radv_instr_is_fp64_alu(instr, NULL))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* 2^e as a double, for e in [-1022, 1023]. */
+static nir_def *
+radv_soft_fp64_exp2i(nir_builder *b, nir_def *e)
+{
+   return nir_pack_64_2x32_split(b, nir_imm_int(b, 0), nir_ishl_imm(b, nir_iadd_imm(b, e, 1023), 20));
+}
+
+/* Replaces alu with an inlined call to the float64.glsl function name (mangled: SPIR-V name). */
+static nir_def *
+radv_soft_fp64_call_type(nir_builder *b, nir_alu_instr *alu, nir_shader *lib, const char *name, const char *mangled,
+                         const struct glsl_type *type)
+{
+   nir_function *func = nir_shader_get_function_for_name(lib, name);
+   if (!func)
+      func = nir_shader_get_function_for_name(lib, mangled);
+   if (!func || !func->impl)
+      return NULL;
+   return nir_lower_softfloat_func(b, alu, func, type);
+}
+
+static nir_def *
+radv_soft_fp64_call(nir_builder *b, nir_alu_instr *alu, nir_shader *lib, const char *name, const char *mangled)
+{
+   return radv_soft_fp64_call_type(b, alu, lib, name, mangled, glsl_uint64_t_type());
+}
+
+/* Rewrites the f64 ops float64.glsl has no function for into ops it has. Runs on scalar code. */
+/* nir_opt_algebraic turns a / b into a * rcp(b) (lower_fdiv); for software fp64 that is two
+ * roundings. Undo it so the division stays correctly rounded. */
+static bool
+radv_soft_fp64_refuse_div(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_fmul || alu->def.bit_size != 64)
       return false;
-   alu->op = nir_op_f2f16_rtz;
-   return true;
+
+   for (unsigned i = 0; i < 2; i++) {
+      if (nir_def_instr_type(alu->src[i].src.ssa) != nir_instr_type_alu)
+         continue;
+      nir_alu_instr *rcp = nir_def_as_alu(alu->src[i].src.ssa);
+      if (rcp->op != nir_op_frcp)
+         continue;
+
+      b->cursor = nir_before_instr(&alu->instr);
+      b->fp_math_ctrl = alu->fp_math_ctrl;
+      nir_def *num = nir_mov_alu(b, alu->src[1 - i], alu->def.num_components);
+      nir_alu_src den_src = rcp->src[0];
+      for (unsigned c = 0; c < alu->def.num_components; c++)
+         den_src.swizzle[c] = rcp->src[0].swizzle[alu->src[i].swizzle[c]];
+      nir_def *den = nir_mov_alu(b, den_src, alu->def.num_components);
+      nir_def_replace(&alu->def, nir_fdiv(b, num, den));
+      return true;
+   }
+   return false;
+}
+
+static nir_def *
+radv_soft_fp64_prelower(nir_builder *b, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return NULL;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   nir_shader *lib = data;
+
+   if (!radv_alu_is_fp64(alu) && alu->op != nir_op_f2f64 && alu->op != nir_op_i2f64 && alu->op != nir_op_u2f64)
+      return NULL;
+
+   const unsigned num_inputs = nir_op_infos[alu->op].num_inputs;
+   const unsigned src_bits = num_inputs ? nir_src_bit_size(alu->src[0].src) : 0;
+   const unsigned dst_bits = alu->def.bit_size;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   b->fp_math_ctrl = alu->fp_math_ctrl;
+
+   nir_def *src[3] = {NULL};
+   for (unsigned i = 0; i < MIN2(num_inputs, 3); i++)
+      src[i] = nir_mov_alu(b, alu->src[i], 1);
+
+   nir_def *res = NULL;
+   switch (alu->op) {
+   /* Correctly rounded in float64.glsl; the Newton expansions are not, and get NaN, inf and
+    * denormals wrong unless the float controls ask for them. */
+   case nir_op_fdiv:
+      res = radv_soft_fp64_call(b, alu, lib, "__fdiv64", "__fdiv64(u641;u641;");
+      break;
+   case nir_op_fsqrt:
+      res = radv_soft_fp64_call(b, alu, lib, "__fsqrt64", "__fsqrt64(u641;");
+      break;
+   case nir_op_frcp:
+      res = nir_fdiv(b, nir_imm_double(b, 1.0), src[0]);
+      break;
+   case nir_op_frsq:
+      /* rsq(-0) = -inf and rsq(+inf) = +0 fall out of 1 / sqrt. */
+      res = nir_fdiv(b, nir_imm_double(b, 1.0), nir_fsqrt(b, src[0]));
+      break;
+   case nir_op_ffma:
+      res = radv_soft_fp64_call(b, alu, lib, "__ffma64", "__ffma64(u641;u641;u641;");
+      break;
+   case nir_op_fsub:
+      res = nir_fadd(b, src[0], nir_fneg(b, src[1]));
+      break;
+   case nir_op_flrp:
+      res = nir_fadd(b, src[0], nir_fmul(b, src[2], nir_fadd(b, src[1], nir_fneg(b, src[0]))));
+      break;
+   case nir_op_fequ:
+      res = nir_inot(b, nir_ior(b, nir_flt(b, src[0], src[1]), nir_flt(b, src[1], src[0])));
+      break;
+   case nir_op_fneo:
+      res = nir_ior(b, nir_flt(b, src[0], src[1]), nir_flt(b, src[1], src[0]));
+      break;
+   case nir_op_fltu:
+      res = nir_inot(b, nir_fge(b, src[0], src[1]));
+      break;
+   case nir_op_fgeu:
+      res = nir_inot(b, nir_flt(b, src[0], src[1]));
+      break;
+   case nir_op_fcanonicalize:
+      res = src[0];
+      break;
+   case nir_op_ldexp: {
+      /* Three exact power-of-two multiplies cover the whole exponent range. */
+      nir_def *e = nir_imin(b, nir_imax(b, src[1], nir_imm_int(b, -2200)), nir_imm_int(b, 2200));
+      nir_def *e1 = nir_imin(b, nir_imax(b, e, nir_imm_int(b, -1022)), nir_imm_int(b, 1023));
+      nir_def *r = nir_isub(b, e, e1);
+      nir_def *e2 = nir_imin(b, nir_imax(b, r, nir_imm_int(b, -1022)), nir_imm_int(b, 1023));
+      nir_def *e3 = nir_isub(b, r, e2);
+      res = nir_fmul(b, src[0], radv_soft_fp64_exp2i(b, e1));
+      res = nir_fmul(b, res, radv_soft_fp64_exp2i(b, e2));
+      res = nir_fmul(b, res, radv_soft_fp64_exp2i(b, e3));
+      break;
+   }
+   case nir_op_f2f16:
+   case nir_op_f2f16_rtz:
+   case nir_op_f2f16_rtne: {
+      if (src_bits != 64)
+         return NULL;
+      /* Toward zero composes; to nearest goes through round-to-odd to avoid double rounding. */
+      const bool rtz = alu->op == nir_op_f2f16_rtz ||
+                       (alu->op == nir_op_f2f16 &&
+                        nir_is_rounding_mode_rtz(b->shader->info.float_controls_execution_mode, 16));
+      nir_def *f32 = radv_soft_fp64_call_type(b, alu, lib, rtz ? "__fp64_to_fp32_rtz" : "__fp64_to_fp32_rto",
+                                              rtz ? "__fp64_to_fp32_rtz(u641;" : "__fp64_to_fp32_rto(u641;",
+                                              glsl_float_type());
+      if (f32)
+         res = rtz ? nir_f2f16_rtz(b, f32) : nir_f2f16_rtne(b, f32);
+      break;
+   }
+   case nir_op_f2f32:
+      if (src_bits != 64 || !nir_is_rounding_mode_rtz(b->shader->info.float_controls_execution_mode, 32))
+         return NULL;
+      res = radv_soft_fp64_call_type(b, alu, lib, "__fp64_to_fp32_rtz", "__fp64_to_fp32_rtz(u641;", glsl_float_type());
+      break;
+   case nir_op_f2f64:
+      if (src_bits != 16)
+         return NULL;
+      res = nir_f2f64(b, nir_f2f32(b, src[0]));
+      break;
+   case nir_op_i2f64:
+      if (src_bits >= 32)
+         return NULL;
+      res = nir_i2f64(b, nir_i2i32(b, src[0]));
+      break;
+   case nir_op_u2f64:
+      if (src_bits >= 32)
+         return NULL;
+      res = nir_u2f64(b, nir_u2u32(b, src[0]));
+      break;
+   case nir_op_f2i8:
+   case nir_op_f2i16:
+      res = nir_i2iN(b, nir_f2i32(b, src[0]), dst_bits);
+      break;
+   case nir_op_f2u8:
+   case nir_op_f2u16:
+      res = nir_u2uN(b, nir_f2u32(b, src[0]), dst_bits);
+      break;
+   default:
+      return NULL;
+   }
+
+   if (!res)
+      return NULL;
+   return res;
+}
+
+/* Inlining a library function adds control flow, but nir_function_impl_lower_instructions keeps
+ * the control flow metadata when the replacement lands in the same block as the old instruction
+ * (it does: both end up after the inlined code). Invalidate it, as nir_lower_doubles does. */
+static bool
+radv_soft_fp64_prelower_pass(nir_shader *nir, nir_shader *lib)
+{
+   bool progress = false;
+   nir_foreach_function_impl (impl, nir) {
+      if (nir_function_impl_lower_instructions(impl, NULL, radv_soft_fp64_prelower, lib)) {
+         nir_index_ssa_defs(impl);
+         nir_progress(true, impl, nir_metadata_none);
+         nir_opt_deref_impl(impl);
+         progress = true;
+      }
+   }
+   return progress;
+}
+
+static void
+radv_lower_soft_fp64(const struct radv_compiler_info *compiler_info, nir_shader *nir)
+{
+   if (!compiler_info->key.soft_fp64 || !radv_shader_has_fp64(nir))
+      return;
+
+   nir_shader *lib = radv_get_softfp64_library(compiler_info);
+   if (!lib)
+      return;
+
+   NIR_PASS(_, nir, nir_lower_frexp);
+
+   /* The div/rcp/rsq/ceil/sub/mod expansions emit new f64 ops in front of the instruction they
+    * replace, which the same pass does not revisit: iterate until nothing changes. */
+   const nir_lower_doubles_options options =
+      nir_lower_dceil | nir_lower_dsub | nir_lower_dmod | nir_lower_fp64_full_software;
+   for (unsigned i = 0; i < 8; i++) {
+      bool progress = false;
+      NIR_PASS(progress, nir, nir_lower_alu_to_scalar, radv_instr_is_fp64_alu, NULL);
+      NIR_PASS(progress, nir, nir_shader_alu_pass, radv_soft_fp64_refuse_div, nir_metadata_control_flow, NULL);
+      NIR_PASS(_, nir, nir_opt_dce);
+      NIR_PASS(progress, nir, radv_soft_fp64_prelower_pass, lib);
+      NIR_PASS(progress, nir, nir_lower_doubles, lib, options);
+      if (!progress)
+         break;
+   }
+
+   /* The inlined library code works through temporaries and deref casts. */
+   NIR_PASS(_, nir, nir_opt_deref);
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(_, nir, nir_opt_cse);
+
+   assert(!radv_shader_has_fp64(nir));
+}
+
+/* RelaxedPrecision math as 16-bit ALU. The 920 runs packed fp16 FMA chains at 1.9x the fp32 rate
+ * (perfax fill_fma_h 1.729 ms vs fill_fma 3.296 ms; vendor 1.781 vs 3.345), and neither driver
+ * lowers mediump on its own (fill_fma_mp == fill_fma on both). A/B knob: RADV_XCLIPSE_MP16 or
+ * debug.radv_xclipse_mp16 = 1. The pipeline cache does not key on it: run with the cache off. */
+static bool
+radv_xclipse_mp16(void)
+{
+   static int mp16 = -1;
+   if (mp16 < 0) {
+      const char *e = getenv("RADV_XCLIPSE_MP16");
+      int v = e && e[0] ? atoi(e) : -1;
+#if DETECT_OS_ANDROID
+      char p[PROP_VALUE_MAX];
+      if (v < 0 && __system_property_get("debug.radv_xclipse_mp16", p) > 0 && p[0])
+         v = atoi(p);
+#endif
+      mp16 = v > 0;
+   }
+   return mp16;
 }
 
 nir_shader *
@@ -552,6 +916,8 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
                .force_nan_preserve_min_max = compiler_info->key.force_nan_preserve_min_max,
                .force_exact_glsl_fma = compiler_info->key.force_exact_glsl_fma,
             },
+         .mediump_16bit_alu = radv_xclipse_mp16(),
+         .mediump_16bit_derivatives = radv_xclipse_mp16(),
          .emit_debug_break = compiler_info->debug.trap_enabled,
          .debug_info = compiler_info->key.nir_debug_info,
          .printf = compiler_info->debug.printf_enabled,
@@ -635,7 +1001,7 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
          NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp | nir_var_shader_temp, NULL);
       }
 
-      NIR_PASS(progress, nir, radv_nir_lower_cooperative_matrix, compiler_info->ac->gfx_level,
+      NIR_PASS(progress, nir, radv_nir_lower_cooperative_matrix, compiler_info->ac->desc_gfx_level,
                nir->info.max_subgroup_size);
       if (progress) {
          NIR_PASS(_, nir, nir_opt_dce);
@@ -701,7 +1067,9 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
           nir->info.stage == MESA_SHADER_GEOMETRY)
          nir_shader_gather_xfb_info(nir);
 
-      NIR_PASS(_, nir, nir_lower_doubles, NULL, nir->options->lower_doubles_options);
+      /* Software fp64 (Xclipse 920) expands these itself, in radv_lower_soft_fp64. */
+      if (!compiler_info->key.soft_fp64)
+         NIR_PASS(_, nir, nir_lower_doubles, NULL, nir->options->lower_doubles_options);
 
       NIR_PASS(_, nir, nir_normalize_sin_cos);
    }
@@ -858,19 +1226,16 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
 
    NIR_PASS(_, nir, nir_lower_memcpy);
 
-   /* Xclipse: the vendor compiler converts f32 to f16 toward zero (probe/gfx/texfx on the 920 and
-    * 960: 1.7 -> 0x3ecc, 70000 -> 65504), where round-to-nearest-even turns values past the f16
-    * range into inf, which then spreads as inf/NaN. Conversions without an explicit RTE execution
-    * mode get the vendor's rounding. RADV's own shaders keep RTE. From paulowesll/mesa
-    * b393e1d6d8. */
-   if (compiler_info->hw.gfx11_isa && !is_meta_shader(nir) &&
-       !nir_is_rounding_mode_rtne(nir->info.float_controls_execution_mode, 16))
-      NIR_PASS(_, nir, nir_shader_alu_pass, radv_xclipse_f2f16_rtz, nir_metadata_control_flow, NULL);
+   /* f32 -> f16 conversions keep round-to-nearest-even on Xclipse. The vendor compiler converts
+    * toward zero, and copying that (b0b1bce6440) made lit distant surfaces purple in GTA V and RE9
+    * on the 920, 940 and 530 (bisected in game with debug.radv_xclipse_kill 0x1). */
 
    unsigned lower_flrp = (nir->options->lower_flrp16 ? 16 : 0) | (nir->options->lower_flrp32 ? 32 : 0) |
                          (nir->options->lower_flrp64 ? 64 : 0);
    if (lower_flrp != 0)
       NIR_PASS(progress, nir, nir_lower_flrp, lower_flrp, false /* always precise */);
+
+   radv_lower_soft_fp64(compiler_info, nir);
 
    if (stage->key.descriptor_heap) {
       const vk_nir_lower_descriptor_heaps_options heap_options = {
@@ -2467,6 +2832,8 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
    /* Xclipse: MEM_ORDERED=1 on every stage, as Mesa 26.3 did (radv_mem_ordered()). 27.0 takes the
     * bit from ACO, which clears it unless a wait mixes vmem types; that model is RDNA3's return
     * ordering, and the A55 (530) freezes came back with 27.0 together with MEM_ORDERED=0. */
+   /* Do not offer a knob to clear it: an A/B with MEM_ORDERED=0 preceded a whole-device crash of
+    * the S26+ (960) on 2026-11-17. */
    if (compiler_info->ac->desc_gfx_level != compiler_info->ac->gfx_level)
       config->mem_ordered = true;
 
@@ -3611,24 +3978,27 @@ radv_fill_llvm_compiler_options(struct radv_llvm_compiler_options *options,
    options->check_ir = compiler_info->debug.check_ir;
 }
 
-/* RADV_XCLIPSE_DLC / debug.radv_xclipse_dlc 1: device-scope loads in APP shaders set DLC too
- * (GLC alone is shader-array scope on the Xclipse; see the device_scope_dlc site below). Off by
- * default for its cost; the knob is folded into the cache UUID like every debug.radv_* property. */
+/* Device-scope loads in APP shaders set DLC too (GLC alone is shader-array scope on the Xclipse;
+ * see the device_scope_dlc site below). On by default where there is more than one shader array
+ * (940/950/960, hw.multi_sa_dlc), as the vendor compiler does (dlc glc on coherent loads, plus
+ * buffer_gl1_inv at acquires). probe/gfx/gl1sa on the 940: about half the slots stale every run
+ * without it, 0 with it. RADV_XCLIPSE_DLC / debug.radv_xclipse_dlc 0 or 1 overrides the default;
+ * the knob is folded into the cache UUID like every debug.radv_* property. */
 static bool
-radv_xclipse_app_dlc(void)
+radv_xclipse_app_dlc(const struct radv_compiler_info *compiler_info)
 {
    static int v = -1;
    if (v < 0) {
       const char *e = getenv("RADV_XCLIPSE_DLC");
-      int on = e && e[0] && e[0] != '0';
+      int knob = e && e[0] ? e[0] != '0' : -1;
 #if DETECT_OS_ANDROID
       char p[PROP_VALUE_MAX] = {0};
-      if (!(e && e[0]) && __system_property_get("debug.radv_xclipse_dlc", p) > 0)
-         on = p[0] && p[0] != '0';
+      if (knob < 0 && __system_property_get("debug.radv_xclipse_dlc", p) > 0 && p[0])
+         knob = p[0] != '0';
 #endif
-      v = on;
+      v = knob < 0 ? 2 : knob;
    }
-   return v;
+   return v == 2 ? compiler_info->hw.multi_sa_dlc : v;
 }
 
 static inline void
@@ -3656,9 +4026,28 @@ radv_aco_fill_compiler_options(struct aco_compiler_options *aco_info, const stru
    if (compiler_info->hw.gfx11_isa)
       aco_info->gfx_level = GFX11;
    aco_info->has_vopd = aco_info->gfx_level >= GFX11 && !compiler_info->hw.gfx11_isa;
-   aco_info->no_delay_alu = compiler_info->hw.gfx11_isa;
+   /* s_delay_alu hung divergent loops on the 920 (July 2026), so it stays off there. The 540's
+    * vendor compiler emits it, and on the 540 it takes perfax fill_alu from 4.06 to 2.76 ms and
+    * cs_alu from 3.96 to 2.67 ms (vendor parity), divergent loops correct (perfax dvcheck),
+    * 2026-11-17. The 940 (RTL S24, 2026-11-18): fill_alu 1.71 -> 1.11 ms, cs_alu 1.63 -> 1.03, cs_dv
+    * 0.51 -> 0.38 (vendor 1.12 / 1.03 / 0.39), dvcheck correct. The 530 (RTL A55, 2026-11-18): fill_alu
+    * 8.49 -> 5.57, cs_alu 8.36 -> 5.32, cs_dv 2.60 -> 1.73 (vendor 5.52 / 5.21 / 3.79). On by default on
+    * the 530, 540, 940 and 960 (hw.delay_alu). A/B knobs, env only (part of the
+    * cache key): RADV_XCLIPSE_DELAY_ALU=0/1 overrides; RADV_XCLIPSE_TRANS_HAZARD=0 drops the GFX11
+    * VALUTransUseHazard depctr (the vendor emits none; measured neutral on the 540). */
+   static int delay_alu = -2, trans_hazard = -1;
+   if (delay_alu == -2) {
+      const char *e = getenv("RADV_XCLIPSE_DELAY_ALU");
+      delay_alu = e && e[0] ? e[0] == '1' : -1;
+      e = getenv("RADV_XCLIPSE_TRANS_HAZARD");
+      trans_hazard = !(e && e[0] == '0');
+   }
+   aco_info->no_delay_alu =
+      compiler_info->hw.gfx11_isa && !(delay_alu >= 0 ? delay_alu : compiler_info->hw.delay_alu);
+   aco_info->no_trans_use_hazard = compiler_info->hw.gfx11_isa && !trans_hazard;
    aco_info->no_permlane64 = compiler_info->hw.gfx11_isa;
    aco_info->ldsdir_valu_drain = compiler_info->hw.gfx11_isa;
+   aco_info->vcmpx_exec_war = compiler_info->hw.gfx11_isa;
    aco_info->gfx10_global_offsets = compiler_info->hw.gfx11_isa;
    aco_info->swizzle_no_idxen = compiler_info->hw.gfx11_isa;
    /* Set per shader in shader_compile(): RADV's own shaders only. */
@@ -3778,11 +4167,13 @@ radv_shader_nir_to_asm(const struct radv_compiler_info *compiler_info, struct ra
       struct aco_shader_info ac_info;
       struct aco_compiler_options ac_opts;
       radv_aco_fill_compiler_options(&ac_opts, compiler_info, &pl_stage->key, gfx_state, wgp_mode, dump_shader);
-      /* Xclipse: device-scope loads set DLC (GFX10_3 cache scopes) only in RADV's own shaders, whose
-       * BVH build spins on other workgroups' writes (it hung on the 4-array 950). In app shaders
-       * the Vulkan memory model marks every load behind a device-scope barrier coherent, and DLC
-       * there sends all of them past GL1: Fenyx on the 530 lost about 5% and Eden on the 940
-       * "tanked a lot".
+      /* Xclipse: device-scope loads set DLC (GFX10_3 cache scopes) in RADV's own shaders, whose
+       * BVH build spins on other workgroups' writes (it hung on the 4-array 950), and in app
+       * shaders on the multi-array chips only (radv_xclipse_app_dlc). In app shaders the Vulkan
+       * memory model marks every load behind a device-scope barrier coherent, and DLC there sends
+       * all of them past GL1: Fenyx on the 530 (one array, no need) lost about 5% and Eden on the
+       * 940 "tanked a lot", but without it the 940 reads other arrays' writes stale (gl1sa), which
+       * the vendor and the other port (paulowesll a53dae3ab4) both avoid with DLC.
        * The tessellation evaluation stage gets it too: its offchip loads read what the hull shader
        * waves of other shader arrays wrote into a ring that every draw reuses, so with GLC alone a
        * TES can hit a line its own array's GL1 kept from an earlier draw. GFX10_3 RADV gives
@@ -3792,7 +4183,7 @@ radv_shader_nir_to_asm(const struct radv_compiler_info *compiler_info, struct ra
       for (unsigned i = 0; i < shader_count; ++i)
          tes |= shaders[i]->info.stage == MESA_SHADER_TESS_EVAL;
       ac_opts.device_scope_dlc =
-         compiler_info->hw.gfx11_isa && (is_meta_shader(shaders[0]) || tes || radv_xclipse_app_dlc());
+         compiler_info->hw.gfx11_isa && (is_meta_shader(shaders[0]) || tes || radv_xclipse_app_dlc(compiler_info));
       radv_aco_convert_shader_info(&ac_info, info, args, compiler_info);
 
       if (compiler_info->key.use_elf) {

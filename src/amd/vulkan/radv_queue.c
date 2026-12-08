@@ -17,6 +17,7 @@
 #include "radv_cp_reg_shadowing.h"
 #include "radv_cs.h"
 #include "radv_device_memory.h"
+#include "radv_formats.h"
 #include "radv_image.h"
 #include "vk_common_entrypoints.h"
 #include "vk_semaphore.h"
@@ -99,6 +100,11 @@ radv_sparse_image_opaque_bind_memory(struct radv_device *device, const VkSparseI
    VK_FROM_HANDLE(radv_image, image, bind->image);
    VkResult result;
 
+   if (radv_bc_emulation_format(image->vk.format) != VK_FORMAT_UNDEFINED)
+      radv_xclipse_bc_census(0x3000000000000000ull ^ ((uint64_t)image->vk.format << 40) ^ image->vk.create_flags,
+                             "[BCC] sparse OPAQUE bind on emulated fmt %u flags 0x%x size %llu",
+                             image->vk.format, (unsigned)image->vk.create_flags, (unsigned long long)image->size);
+
    for (uint32_t i = 0; i < bind->bindCount; ++i) {
       struct radv_device_memory *mem = NULL;
 
@@ -121,6 +127,11 @@ radv_sparse_image_bind_memory(struct radv_device *device, const VkSparseImageMem
    const struct radv_physical_device *pdev = radv_device_physical(device);
    const struct radeon_surf *surface = &image->planes[0].surface;
    uint32_t bs = vk_format_get_blocksize(image->vk.format);
+
+   if (radv_bc_emulation_format(image->vk.format) != VK_FORMAT_UNDEFINED)
+      radv_xclipse_bc_census(0x3100000000000000ull ^ ((uint64_t)image->vk.format << 40) ^ image->vk.create_flags,
+                             "[BCC] sparse IMAGE bind on emulated fmt %u type %u flags 0x%x: binds plane 0 only",
+                             image->vk.format, image->vk.image_type, (unsigned)image->vk.create_flags);
    VkResult result;
 
    for (uint32_t i = 0; i < bind->bindCount; ++i) {
@@ -887,7 +898,13 @@ radv_emit_graphics(struct radv_device *device, struct radv_cmd_stream *cs)
    const struct ac_xclipse_pbb *xpbb = ac_xclipse_pbb(&pdev->info);
    if (xpbb) {
       ac_pm4_set_reg(pm4, R_028C48_PA_SC_BINNER_CNTL_1, xpbb->cntl_1);
-      ac_pm4_set_reg(pm4, R_028C54_PA_SC_BINNER_CNTL_2, xpbb->cntl_2);
+      /* RADV_XCLIPSE_PBB_CNTL2=<hex>: PA_SC_BINNER_CNTL_2 override, for A/B. */
+      static int64_t cntl2 = -2;
+      if (cntl2 == -2) {
+         const char *e = getenv("RADV_XCLIPSE_PBB_CNTL2");
+         cntl2 = e && e[0] ? (int64_t)strtoul(e, NULL, 16) : -1;
+      }
+      ac_pm4_set_reg(pm4, R_028C54_PA_SC_BINNER_CNTL_2, cntl2 >= 0 ? (uint32_t)cntl2 : xpbb->cntl_2);
    }
 
    if (!has_clear_state) {

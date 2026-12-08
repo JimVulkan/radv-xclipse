@@ -269,9 +269,27 @@ radv_filter_minmax_enabled(const struct radv_physical_device *pdev)
    return !(pdev->info.family == CHIP_TAHITI || pdev->info.family == CHIP_VERDE);
 }
 
+/* Xclipse 530: the kernel maps every BO write-combined (the SoC is not dma-coherent) and the CPU
+ * faults (SIGBUS) on any atomic or exclusive access to such memory, with our driver and the
+ * vendor's (probe/gfx/mapatom on the A55). Apps that place guest memory in a mapped BO through
+ * placed maps (BOTWRecompAndroid, radv-xclipse#29) crash on their first lock; the vendor driver
+ * lacks the extension, so they copy through the CPU instead. Hide it there too, unless
+ * RADV_XCLIPSE_PLACED_MAPS=1 / debug.radv_xclipse_placed_maps 1. */
+static bool
+radv_map_memory_placed_enabled(const struct radv_physical_device *pdev)
+{
+   if (pdev->info.xclipse_model == AC_XCLIPSE_530)
+      return radv_xclipse_flag("RADV_XCLIPSE_PLACED_MAPS", "radv_xclipse_placed_maps");
+   return true;
+}
+
 static bool
 radv_cooperative_matrix_enabled(const struct radv_physical_device *pdev)
 {
+   /* Xclipse: the shader core decodes GFX11 WMMA, but the 920 returned zeros (10-27). Opt-in with
+    * RADV_XCLIPSE_COOPMAT=1 / debug.radv_xclipse_coopmat 1 until a chip passes probe/gfx/coopmat. */
+   if (pdev->info.gfx11_shader_core && pdev->info.gfx_level < GFX11)
+      return !pdev->use_llvm && radv_xclipse_flag("RADV_XCLIPSE_COOPMAT", "radv_xclipse_coopmat");
    return pdev->info.gfx_level >= GFX11 && !pdev->use_llvm;
 }
 
@@ -511,6 +529,31 @@ radv_xclipse_android_disk_cache(const struct radv_physical_device *pdev)
             *slash = '\0';
          if (access(dir, W_OK) == 0)
             how = "driver dir";
+         else
+            dir[0] = '\0';
+      }
+   }
+
+   /* A driver installed read-only (system, or inside an APK's lib dir): fall back to the app's own
+    * cache dir, named after the package in cmdline. Skipped for Wine processes, whose cmdline is a
+    * Windows path or an .exe name. */
+   if (!dir[0]) {
+      char pkg[256] = {0};
+      FILE *f = fopen("/proc/self/cmdline", "re");
+      if (f) {
+         if (!fgets(pkg, sizeof(pkg), f))
+            pkg[0] = '\0';
+         fclose(f);
+      }
+      char *colon = strchr(pkg, ':');
+      if (colon)
+         *colon = '\0';
+      size_t len = strlen(pkg);
+      if (len && strchr(pkg, '.') && !strchr(pkg, '/') && !strchr(pkg, '\\') &&
+          !(len > 4 && !strcasecmp(pkg + len - 4, ".exe"))) {
+         snprintf(dir, sizeof(dir), "/data/data/%s/cache", pkg);
+         if (access(dir, W_OK) == 0)
+            how = "app cache dir";
          else
             dir[0] = '\0';
       }
@@ -1181,7 +1224,10 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
       .EXT_global_priority = true,
       .EXT_global_priority_query = true,
       .EXT_graphics_pipeline_library = !pdev->use_llvm && !(RADV_DEBUG(instance, NO_GPL)),
+#ifdef RADV_USE_WSI_PLATFORM
+      /* Needs VK_KHR_swapchain; on Android the platform loader provides both. */
       .EXT_hdr_metadata = true,
+#endif
       .EXT_host_image_copy = radv_host_image_copy_enabled(pdev),
       .EXT_host_query_reset = true,
       .EXT_image_2d_view_of_3d = true,
@@ -1198,7 +1244,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
       .EXT_legacy_vertex_attributes = !pdev->use_llvm,
       .EXT_line_rasterization = true,
       .EXT_load_store_op_none = true,
-      .EXT_map_memory_placed = true,
+      .EXT_map_memory_placed = radv_map_memory_placed_enabled(pdev),
       .EXT_memory_budget = true,
       .EXT_memory_priority = true,
       .EXT_mesh_shader = radv_taskmesh_enabled(pdev),
@@ -1609,9 +1655,9 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
       .shaderSubgroupUniformControlFlow = true,
 
       /* VK_EXT_map_memory_placed */
-      .memoryMapPlaced = true,
+      .memoryMapPlaced = radv_map_memory_placed_enabled(pdev),
       .memoryMapRangePlaced = false,
-      .memoryUnmapReserve = true,
+      .memoryUnmapReserve = radv_map_memory_placed_enabled(pdev),
 
       /* VK_EXT_multi_draw */
       .multiDraw = true,
@@ -1683,7 +1729,7 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
 
       /* VK_EXT_image_2d_view_of_3d  */
       .image2DViewOf3D = true,
-      .sampler2DViewOf3D = false,
+      .sampler2DViewOf3D = pdev->info.gfx11_shader_core,
 
       /* VK_INTEL_shader_integer_functions2 */
       .shaderIntegerFunctions2 = true,
@@ -2105,6 +2151,19 @@ radv_init_image_properties(struct radv_physical_device *pdev)
    pdev->image_props.max_array_layers = pdev->info.gfx_level >= GFX10 ? 8192 : 2048;
 }
 
+/* Every Xclipse kernel reports PCI device ID 0x73a0 (the S24's 940 included), but in Vulkan only
+ * the 920 is 0x73a0: the vendor ICD reports the chip revision on the others (940 on the S24:
+ * deviceID 0x02600200, MGFX2 EVT1). Report what the vendor reports, so titles and game profiles
+ * that key on deviceID do not take every Xclipse for a 920. Kernel-side gates keep pci_id. */
+static uint32_t
+radv_xclipse_device_id(const struct radv_physical_device *pdev)
+{
+   if (pdev->info.xclipse_model != AC_XCLIPSE_NONE && pdev->info.xclipse_model != AC_XCLIPSE_920 &&
+       pdev->info.chip_rev)
+      return pdev->info.chip_rev;
+   return pdev->info.pci_id;
+}
+
 static void
 radv_get_physical_device_properties(struct radv_physical_device *pdev)
 {
@@ -2159,7 +2218,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
       /* Xclipse 920: report Samsung's vendor ID (0x144d) like the vendor ICD. With AMD's 0x1002
        * Windows games take AMD-specific paths that fail under Wine/Winlator. */
       .vendorID = pdev->info.gfx11_shader_core ? 0x144d : ATI_VENDOR_ID,
-      .deviceID = pdev->info.pci_id,
+      .deviceID = radv_xclipse_device_id(pdev),
       .deviceType = device_type,
       .maxImageDimension1D = pdev->image_props.max_dims.width,
       .maxImageDimension2D = MIN2(pdev->image_props.max_dims.width, pdev->image_props.max_dims.height),
@@ -2291,7 +2350,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
       .maxMultiviewInstanceIndex = INT_MAX,
       .protectedNoFault = false,
       .maxPerSetDescriptors = RADV_MAX_PER_SET_DESCRIPTORS,
-      .maxMemoryAllocationSize = RADV_MAX_MEMORY_ALLOCATION_SIZE,
+      .maxMemoryAllocationSize = radv_max_allocation_size(pdev),
 
       /* Vulkan 1.2 */
       /* On AMD hardware, denormals and rounding modes for fp16/fp64 are
@@ -2318,10 +2377,11 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
       .shaderRoundingModeRTEFloat16 = has_fp16,
       .shaderRoundingModeRTZFloat16 = has_fp16 && !pdev->use_llvm,
       .shaderSignedZeroInfNanPreserveFloat16 = has_fp16,
-      .shaderDenormFlushToZeroFloat64 = !pdev->use_llvm,
+      /* Xclipse fp64 is software (radv_lower_soft_fp64): round-to-nearest-even with denorms. */
+      .shaderDenormFlushToZeroFloat64 = !pdev->use_llvm && !pdev->xclipse_soft_fp64,
       .shaderDenormPreserveFloat64 = true,
       .shaderRoundingModeRTEFloat64 = true,
-      .shaderRoundingModeRTZFloat64 = !pdev->use_llvm,
+      .shaderRoundingModeRTZFloat64 = !pdev->use_llvm && !pdev->xclipse_soft_fp64,
       .shaderSignedZeroInfNanPreserveFloat64 = true,
       .maxUpdateAfterBindDescriptorsInAllPools = UINT32_MAX / 64,
       .shaderUniformBufferArrayNonUniformIndexingNative = false,
@@ -2407,7 +2467,7 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
       .storageTexelBufferOffsetSingleTexelAlignment = true,
       .uniformTexelBufferOffsetAlignmentBytes = 4,
       .uniformTexelBufferOffsetSingleTexelAlignment = true,
-      .maxBufferSize = RADV_MAX_MEMORY_ALLOCATION_SIZE,
+      .maxBufferSize = radv_max_allocation_size(pdev),
 
       /* Vulkan 1.4 */
       .lineSubPixelPrecisionBits = 4,
@@ -3160,10 +3220,10 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
 
    pdev->dcc_msaa_allowed = (instance->perftest_flags & RADV_PERFTEST_DCC_MSAA);
 
-   /* Xclipse 920: MSAA the GFX11 way, without FMASK (the texture unit's fmask fetch never engages for
-    * our descriptors). Bit-identical to the vendor. */
+   /* Xclipse: FMASK + CMASK where ac_xclipse_fmask() says so (920, 960), else MSAA the GFX11 way with
+    * planar fragments and no metadata. */
    pdev->use_fmask = pdev->info.compiler_info.has_fmask && !(RADV_DEBUG(instance, NO_FMASK)) &&
-                     !pdev->info.gfx11_shader_core;
+                     (!pdev->info.gfx11_shader_core || ac_xclipse_fmask(&pdev->info));
 
    pdev->force_64_byte_sampled_image = !pdev->use_fmask && pdev->drirc.debug.force_64_byte_sampled_image;
 
@@ -3207,11 +3267,25 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
 
    pdev->emulate_ngg_gs_query_pipeline_stat = pdev->use_ngg && pdev->info.gfx_level < GFX11;
 
+   /* Xclipse: GDS atomics from NGG shaders hang the GPU, so use the GFX11
+    * memory counters. Must match shader_query_mem in radv_shader_args.c. */
+   pdev->shader_query_mem = pdev->info.gfx_level >= GFX11 || pdev->info.gfx11_shader_core;
+
    pdev->emulate_mesh_shader_queries = pdev->info.gfx_level == GFX10_3;
 
    /* PKT3_LOAD_SH_REG_INDEX is supported on GFX8+, but it hangs with compute queues until GFX10.3. */
    pdev->load_grid_size_from_user_sgpr = pdev->info.gfx_level >= GFX10_3;
    pdev->xclipse_taskmesh_emul = pdev->info.xclipse_model != AC_XCLIPSE_NONE;
+
+   /* The first f64 VALU instruction hangs the GPU on the Xclipse 920 and on the 940 (f64ops op 0,
+    * v_cvt_f64_f32, one lane); the vendor hides shaderFloat64 on both. Lower fp64 to integer code on
+    * every Xclipse: the other models are unmeasured and a hang costs far more than the slow path.
+    * RADV_XCLIPSE_SOFT_FP64=0/1 overrides.
+    */
+   pdev->xclipse_soft_fp64 = pdev->info.xclipse_model != AC_XCLIPSE_NONE && !pdev->use_llvm;
+   if (pdev->info.xclipse_model != AC_XCLIPSE_NONE && getenv("RADV_XCLIPSE_SOFT_FP64") &&
+       getenv("RADV_XCLIPSE_SOFT_FP64")[0])
+      pdev->xclipse_soft_fp64 = atoi(getenv("RADV_XCLIPSE_SOFT_FP64")) != 0 && !pdev->use_llvm;
 
    /* Determine the number of threads per wave for all stages. */
    pdev->cs_wave_size = 64;
@@ -3243,6 +3317,12 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
    radv_probe_video_encode(pdev);
 
    radv_physical_device_init_mem_types(pdev);
+
+   /* The vendor driver reports 2 GB. Tried as the 530 default for radv-xclipse#29 (BOTW in an NVN
+    * emulator); it did not change that crash, so it is opt-in. */
+   pdev->max_alloc_size = radv_xclipse_flag("RADV_XCLIPSE_ALLOC_2GB", "radv_xclipse_alloc_2gb")
+                             ? (2048ull << 20)
+                             : RADV_MAX_MEMORY_ALLOCATION_SIZE;
 
    radv_physical_device_get_supported_extensions(pdev, &pdev->vk.supported_extensions);
    radv_physical_device_get_features(pdev, &pdev->vk.supported_features);
@@ -3889,6 +3969,9 @@ radv_GetPhysicalDeviceMultisamplePropertiesEXT(VkPhysicalDevice physicalDevice, 
    VkSampleCountFlagBits supported_samples = VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT | VK_SAMPLE_COUNT_8_BIT;
    if (pdev->info.gfx_level >= GFX10)
       supported_samples |= VK_SAMPLE_COUNT_1_BIT;
+   /* Must match sampleLocationSampleCounts, which drops 8x on Xclipse. */
+   if (pdev->info.gfx11_shader_core)
+      supported_samples &= ~VK_SAMPLE_COUNT_8_BIT;
 
    if (samples & supported_samples) {
       pMultisampleProperties->maxSampleLocationGridSize = (VkExtent2D){2, 2};

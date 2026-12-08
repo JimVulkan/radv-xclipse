@@ -459,6 +459,27 @@ radv_is_format_emulated(const struct radv_physical_device *pdev, VkFormat format
    return false;
 }
 
+/* Xclipse: linear tiling for the compressed formats the texture unit decodes natively (BC1-BC3,
+ * ASTC LDR, ETC2/EAC). addrlib accepts SW_LINEAR for block formats on GFX10 and the vendor driver
+ * exposes linear ASTC and ETC2/EAC; emulated formats are stored as another format and stay optimal
+ * only. */
+static VkFormatFeatureFlags2
+radv_xclipse_linear_compressed_features(const struct radv_physical_device *pdev, VkFormat format,
+                                        VkFormatFeatureFlags2 tiled)
+{
+   const struct util_format_description *desc = radv_format_description(format);
+
+   if (pdev->info.xclipse_model == AC_XCLIPSE_NONE || radv_is_format_emulated(pdev, format))
+      return 0;
+   if (desc->layout != UTIL_FORMAT_LAYOUT_S3TC && !radv_xclipse_is_native_astc(pdev, format) &&
+       !radv_xclipse_is_native_etc2(pdev, format))
+      return 0;
+
+   return tiled & (VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                   VK_FORMAT_FEATURE_2_BLIT_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+                   VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT);
+}
+
 static void
 radv_physical_device_get_format_properties(struct radv_physical_device *pdev, VkFormat format,
                                            VkFormatProperties3 *out_properties)
@@ -466,8 +487,11 @@ radv_physical_device_get_format_properties(struct radv_physical_device *pdev, Vk
    VkFormatFeatureFlags2 linear = 0, tiled = 0, buffer = 0;
    const struct util_format_description *desc = radv_format_description(format);
    bool scaled = false;
+   /* Xclipse samples G8B8G8R8_422 and B8G8R8G8_422 with the hardware 422 formats of the R/B-swapped
+    * layouts and a swapped swizzle (radv_xclipse_422_format). */
+   const bool xclipse_422 = pdev->info.gfx11_shader_core && radv_xclipse_422_format(format) != PIPE_FORMAT_NONE;
    /* TODO: implement some software emulation of SUBSAMPLED formats. */
-   if (desc->format == PIPE_FORMAT_NONE || desc->layout == UTIL_FORMAT_LAYOUT_SUBSAMPLED) {
+   if (desc->format == PIPE_FORMAT_NONE || (desc->layout == UTIL_FORMAT_LAYOUT_SUBSAMPLED && !xclipse_422)) {
       out_properties->linearTilingFeatures = linear;
       out_properties->optimalTilingFeatures = tiled;
       out_properties->bufferFeatures = buffer;
@@ -484,6 +508,14 @@ radv_physical_device_get_format_properties(struct radv_physical_device *pdev, Vk
          tiled = VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
                  VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
                  VK_FORMAT_FEATURE_2_BLIT_SRC_BIT;
+
+         /* Natively decoded: the memory is the API format, so host image copy is a plain
+          * (de)swizzle of blocks. */
+         if ((radv_xclipse_is_native_astc(pdev, format) || radv_xclipse_is_native_etc2(pdev, format)) &&
+             radv_host_image_copy_enabled(pdev))
+            tiled |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT;
+
+         linear |= radv_xclipse_linear_compressed_features(pdev, format, tiled);
 
          /* MINMAX only when emulating: the vendor advertises 0xd401 without it for native
           * compressed formats. */
@@ -526,8 +558,13 @@ radv_physical_device_get_format_properties(struct radv_physical_device *pdev, Vk
       if (multiplanar)
          tiling |= VK_FORMAT_FEATURE_2_DISJOINT_BIT;
 
+      /* Xclipse 422 images are linear surfaces whatever their tiling, so both tilings get the same
+       * features, host image copies included (one 32-bit element per 2x1 block to addrlib). */
+      if (xclipse_422 && radv_host_image_copy_enabled(pdev))
+         tiling |= VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT;
+
       /* Fails for unknown reasons with linear tiling & subsampled formats. */
-      if (desc->layout != UTIL_FORMAT_LAYOUT_SUBSAMPLED)
+      if (desc->layout != UTIL_FORMAT_LAYOUT_SUBSAMPLED || xclipse_422)
          linear = tiling;
 
       if (pdev->video_decode_enabled) {
@@ -565,7 +602,10 @@ radv_physical_device_get_format_properties(struct radv_physical_device *pdev, Vk
       buffer |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
 
    if (radv_is_buffer_format_supported(format, &scaled)) {
-      if (format != VK_FORMAT_R64_UINT && format != VK_FORMAT_R64_SINT && !scaled && !vk_format_is_srgb(format))
+      /* Xclipse: the buffer descriptor has USCALED/SSCALED number formats, so typed loads return
+       * the converted floats; the vendor driver exposes these as uniform texel buffers too. */
+      const bool scaled_ok = !scaled || pdev->info.xclipse_model != AC_XCLIPSE_NONE;
+      if (format != VK_FORMAT_R64_UINT && format != VK_FORMAT_R64_SINT && scaled_ok && !vk_format_is_srgb(format))
          buffer |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
       buffer |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT | VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
                 VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
@@ -669,6 +709,14 @@ radv_physical_device_get_format_properties(struct radv_physical_device *pdev, Vk
       tiled |= VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
       linear |= VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT;
       break;
+   case VK_FORMAT_R4G4_UNORM_PACK8:
+      /* Hardware 4_4_UNORM: sampled and transfer, not a render target, as the Xclipse vendor
+       * driver exposes it (0xd401, no buffer features). Clears pack it to R8_UINT. Only checked
+       * on Xclipse. */
+      buffer = 0;
+      if (pdev->info.xclipse_model == AC_XCLIPSE_NONE)
+         linear = tiled = 0;
+      break;
    default:
       break;
    }
@@ -676,9 +724,9 @@ radv_physical_device_get_format_properties(struct radv_physical_device *pdev, Vk
    if (vk_acceleration_struct_vtx_format_supported(format))
       buffer |= VK_FORMAT_FEATURE_2_ACCELERATION_STRUCTURE_VERTEX_BUFFER_BIT_KHR;
 
-   /* addrlib does not support linear compressed textures. */
+   /* addrlib does not support linear compressed textures (except as above on Xclipse). */
    if (vk_format_is_compressed(format))
-      linear = 0;
+      linear = radv_xclipse_linear_compressed_features(pdev, format, tiled);
 
    /* From the Vulkan spec 1.2.163:
     *
@@ -722,7 +770,8 @@ radv_physical_device_get_format_properties(struct radv_physical_device *pdev, Vk
     * two texels reads the second texel). The vendor driver advertises no linear filtering for
     * exactly these 13 formats (probe/gfx/fmtfeat), so neither do we. Found in paulowesll/mesa
     * 86f8dbcb99. */
-   if (pdev->info.xclipse_model != AC_XCLIPSE_NONE && desc->layout == UTIL_FORMAT_LAYOUT_PLAIN) {
+   if (pdev->info.xclipse_model != AC_XCLIPSE_NONE && desc->layout == UTIL_FORMAT_LAYOUT_PLAIN &&
+       !(ac_xclipse_kill() & AC_XCLIPSE_KILL_NEAREST)) {
       bool nearest_only = vk_format_has_depth(format);
       for (unsigned c = 0; c < desc->nr_channels; c++) {
          if ((desc->channel[c].size == 16 && desc->channel[c].normalized) ||
@@ -1219,7 +1268,7 @@ radv_get_image_format_properties(struct radv_physical_device *pdev, const VkPhys
 
    maxMipLevels = util_logbase2(maxExtent.width) + 1;
 
-   if (desc->layout == UTIL_FORMAT_LAYOUT_SUBSAMPLED) {
+   if (desc->layout == UTIL_FORMAT_LAYOUT_SUBSAMPLED && radv_xclipse_422_format(format) == PIPE_FORMAT_NONE) {
       /* Might be able to support but the entire format support is
        * messy, so taking the lazy way out. */
       maxArraySize = 1;
@@ -1332,8 +1381,8 @@ radv_get_image_format_properties(struct radv_physical_device *pdev, const VkPhys
       if (!radv_sparse_enabled(pdev))
          goto unsupported;
 
-      /* Sparse resources with multi-planar formats are unsupported. */
-      if (vk_format_get_plane_count(format) > 1)
+      /* Sparse resources with multi-planar formats are unsupported, and 422 images are always linear. */
+      if (vk_format_get_plane_count(format) > 1 || desc->layout == UTIL_FORMAT_LAYOUT_SUBSAMPLED)
          goto unsupported;
 
       /* Sparse resources with host-transfer are unsupported. */
@@ -1734,6 +1783,12 @@ radv_GetImageSparseMemoryRequirements2(VkDevice _device, const VkImageSparseMemo
          if (pdev->info.gfx_level >= GFX9) {
             /* The tail is always a single tile per layer. */
             req->memoryRequirements.imageMipTailSize = 65536;
+            /* A 3D tail repeats in every 64 KiB z-slab. When level 0 is already in the tail and is
+             * deeper than one slab, the whole image is tail: report all of it, or slices past the
+             * first slab are never bound (compressed_3D astc 8x5 and up, 51x65x17, sparse). */
+            if (image->vk.image_type == VK_IMAGE_TYPE_3D && req->memoryRequirements.imageMipTailFirstLod == 0 &&
+                image->vk.extent.depth > image->planes[0].surface.prt_tile_depth)
+               req->memoryRequirements.imageMipTailSize = align64(image->planes[0].surface.total_size, 65536);
             req->memoryRequirements.imageMipTailOffset =
                image->planes[0].surface.u.gfx9.prt_level_offset[req->memoryRequirements.imageMipTailFirstLod] & ~65535;
             req->memoryRequirements.imageMipTailStride = image->planes[0].surface.u.gfx9.surf_slice_size;

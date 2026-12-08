@@ -146,6 +146,11 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
       uint64_t alloc_size = align64(pAllocateInfo->allocationSize, 4096);
       uint32_t heap_index;
 
+      if (pAllocateInfo->allocationSize > radv_max_allocation_size(pdev)) {
+         result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         goto fail;
+      }
+
       heap_index = pdev->memory_properties.memoryTypes[pAllocateInfo->memoryTypeIndex].heapIndex;
       domain = pdev->memory_domains[pAllocateInfo->memoryTypeIndex];
       flags |= pdev->memory_flags[pAllocateInfo->memoryTypeIndex];
@@ -306,7 +311,10 @@ radv_MapMemory2(VkDevice _device, const VkMemoryMapInfo *pMemoryMapInfo, void **
    void *fixed_address = NULL;
    bool use_fixed_address = false;
 
-   if (pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT) {
+   /* Honour a placed map only when the app enabled memoryMapPlaced. The 530 hides the extension
+    * (CPU atomics on its write-combined BOs SIGBUS), but an app that passed the placed bit anyway
+    * still got its fixed address and put a guest heap there (BOTW, radv-xclipse#29). */
+   if ((pMemoryMapInfo->flags & VK_MEMORY_MAP_PLACED_BIT_EXT) && device->vk.enabled_features.memoryMapPlaced) {
       const VkMemoryMapPlacedInfoEXT *placed_info =
          vk_find_struct_const(pMemoryMapInfo->pNext, MEMORY_MAP_PLACED_INFO_EXT);
       if (placed_info) {
@@ -337,7 +345,8 @@ radv_UnmapMemory2(VkDevice _device, const VkMemoryUnmapInfo *pMemoryUnmapInfo)
 
    vk_rmv_log_cpu_map(&device->vk, radv_buffer_get_va(mem->bo), true);
    if (mem->vk.host_ptr == NULL)
-      device->ws->buffer_unmap(device->ws, mem->bo, (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT));
+      device->ws->buffer_unmap(device->ws, mem->bo, (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) &&
+                                                device->vk.enabled_features.memoryUnmapReserve);
 
    return VK_SUCCESS;
 }

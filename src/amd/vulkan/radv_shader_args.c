@@ -490,7 +490,8 @@ declare_unmerged_vs_tcs_args(struct radv_shader_args_state *state, const enum am
 
 static void
 declare_unmerged_vs_tes_gs_args(struct radv_shader_args_state *state, const enum amd_gfx_level gfx_level,
-                                const struct radv_shader_info *info, const struct user_sgpr_info *user_sgpr_info)
+                                const struct radv_shader_info *info, const struct user_sgpr_info *user_sgpr_info,
+                                bool shader_query_mem)
 {
    /* SGPRs */
    RADV_ADD_UD_ARG(state, 2, AC_ARG_VALUE, prolog_inputs, AC_UD_VS_PROLOG_INPUTS);
@@ -506,7 +507,7 @@ declare_unmerged_vs_tes_gs_args(struct radv_shader_args_state *state, const enum
 
    if (info->is_ngg) {
       RADV_ADD_UD_ARG(state, 1, AC_ARG_VALUE, ngg_state, AC_UD_NGG_STATE);
-      if (gfx_level >= GFX11)
+      if (shader_query_mem)
          RADV_ADD_UD_ARG(state, 1, AC_ARG_VALUE, ngg_query_buf_va, AC_UD_NGG_QUERY_BUF_VA);
    }
    RADV_ADD_UD_ARG(state, 1, AC_ARG_VALUE, vgt_esgs_ring_itemsize, AC_UD_VGT_ESGS_RING_ITEMSIZE);
@@ -576,6 +577,10 @@ declare_shader_args(const struct radv_compiler_info *compiler_info, struct radv_
                     mesa_shader_stage stage, mesa_shader_stage previous_stage, struct user_sgpr_info *user_sgpr_info)
 {
    const enum amd_gfx_level gfx_level = compiler_info->ac->gfx_level;
+   /* Xclipse keeps shader query counters in memory as on GFX11: its GDS
+    * atomics hang the GPU. Must match radv_physical_device::shader_query_mem.
+    */
+   const bool shader_query_mem = gfx_level >= GFX11 || compiler_info->hw.gfx11_isa;
    bool has_shader_query = info->has_prim_query || info->has_xfb_query ||
                            (stage == MESA_SHADER_GEOMETRY && info->gs.has_pipeline_stat_query) ||
                            (stage == MESA_SHADER_MESH && info->ms.has_query) ||
@@ -821,7 +826,7 @@ declare_shader_args(const struct radv_compiler_info *compiler_info, struct radv_
          RADV_ADD_NULL_ARG(state, AC_ARG_SGPR, 1, AC_ARG_VALUE);
 
          if (info->merged_shader_compiled_separately) {
-            declare_unmerged_vs_tes_gs_args(state, gfx_level, info, user_sgpr_info);
+            declare_unmerged_vs_tes_gs_args(state, gfx_level, info, user_sgpr_info, shader_query_mem);
          } else {
             if (previous_stage == MESA_SHADER_VERTEX) {
                declare_vs_specific_input_sgprs(state, info);
@@ -850,7 +855,7 @@ declare_shader_args(const struct radv_compiler_info *compiler_info, struct radv_
 
                declare_ngg_sgprs(state, info, ngg_needs_state_sgpr);
 
-               if (gfx_level >= GFX11 && has_shader_query)
+               if (shader_query_mem && has_shader_query)
                   RADV_ADD_UD_ARG(state, 1, AC_ARG_VALUE, ngg_query_buf_va, AC_UD_NGG_QUERY_BUF_VA);
             }
 

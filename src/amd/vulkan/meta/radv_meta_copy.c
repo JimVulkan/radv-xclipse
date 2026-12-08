@@ -395,6 +395,11 @@ radv_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToIm
 
    const VkAddressCopyFlagsKHR src_copy_flags = radv_get_copy_flags_from_bo(src_buffer->bo);
 
+   if (radv_bc_emulation_format(dst_image->vk.format) != VK_FORMAT_UNDEFINED)
+      radv_xclipse_bc_census(0x4000000000000000ull ^ ((uint64_t)dst_image->vk.format << 40) ^ cmd_buffer->qf,
+                             "[BCC] buf->img fmt %u qf %u regions %u", dst_image->vk.format, cmd_buffer->qf,
+                             pCopyBufferToImageInfo->regionCount);
+
    radv_suspend_conditional_rendering(cmd_buffer);
 
    radv_meta_begin(cmd_buffer);
@@ -496,6 +501,7 @@ radv_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer, const VkCopyBufferToIm
    if (bc_defer_window)
       cmd_buffer->state.bc_decode_active--;
 
+   radv_xclipse_fmt96_refresh(cmd_buffer, dst_image);
    radv_meta_end(cmd_buffer);
 
    radv_resume_conditional_rendering(cmd_buffer);
@@ -561,6 +567,7 @@ radv_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer, const VkCopyDeviceMe
          radv_meta_decode_bc_flush(cmd_buffer, dst_image, pCopyMemoryInfo->regionCount);
    }
 
+   radv_xclipse_fmt96_refresh(cmd_buffer, dst_image);
    radv_meta_end(cmd_buffer);
 
    radv_resume_conditional_rendering(cmd_buffer);
@@ -660,6 +667,10 @@ radv_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer, const VkCopyImageToBuf
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
    const VkAddressCopyFlagsKHR dst_copy_flags = radv_get_copy_flags_from_bo(dst_buffer->bo);
+
+   if (radv_bc_emulation_format(src_image->vk.format) != VK_FORMAT_UNDEFINED)
+      radv_xclipse_bc_census(0x4100000000000000ull ^ ((uint64_t)src_image->vk.format << 40) ^ cmd_buffer->qf,
+                             "[BCC] img->buf fmt %u qf %u (reads plane 0)", src_image->vk.format, cmd_buffer->qf);
 
    radv_suspend_conditional_rendering(cmd_buffer);
 
@@ -983,6 +994,17 @@ radv_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pCopyI
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
+   if (radv_bc_emulation_format(src_image->vk.format) != VK_FORMAT_UNDEFINED ||
+       radv_bc_emulation_format(dst_image->vk.format) != VK_FORMAT_UNDEFINED)
+      radv_xclipse_bc_census(0x4200000000000000ull ^ ((uint64_t)src_image->vk.format << 40) ^
+                                ((uint64_t)dst_image->vk.format << 20) ^ cmd_buffer->qf,
+                             "[BCC] img->img %u -> %u qf %u regions %u alias %u/%u r0 mip %u->%u %ux%ux%u",
+                             src_image->vk.format, dst_image->vk.format, cmd_buffer->qf, pCopyImageInfo->regionCount,
+                             src_image->xclipse_bc_alias, dst_image->xclipse_bc_alias,
+                             pCopyImageInfo->pRegions[0].srcSubresource.mipLevel,
+                             pCopyImageInfo->pRegions[0].dstSubresource.mipLevel, pCopyImageInfo->pRegions[0].extent.width,
+                             pCopyImageInfo->pRegions[0].extent.height, pCopyImageInfo->pRegions[0].extent.depth);
+
    radv_suspend_conditional_rendering(cmd_buffer);
 
    radv_meta_begin(cmd_buffer);
@@ -1068,6 +1090,7 @@ radv_CmdCopyImage2(VkCommandBuffer commandBuffer, const VkCopyImageInfo2 *pCopyI
          radv_meta_decode_bc_flush(cmd_buffer, dst_image, pCopyImageInfo->regionCount);
    }
 
+   radv_xclipse_fmt96_refresh(cmd_buffer, dst_image);
    radv_meta_end(cmd_buffer);
 
    radv_resume_conditional_rendering(cmd_buffer);
@@ -1136,6 +1159,7 @@ radv_CmdCopyMemoryToImageIndirectKHR(VkCommandBuffer commandBuffer,
       radv_meta_decode_etc_indirect(cmd_buffer, pCopyMemoryToImageIndirectInfo);
    }
 
+   radv_xclipse_fmt96_refresh(cmd_buffer, dst_image);
    radv_meta_end(cmd_buffer);
 
    radv_resume_conditional_rendering(cmd_buffer);

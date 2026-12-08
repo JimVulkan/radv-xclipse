@@ -39,6 +39,8 @@ d = 'd'
 e = 'e'
 NAN = math.nan
 
+when = nir_algebraic.TransformCondExpr
+
 has_fmulz = '(options->has_fmulz || \
               (options->has_fmulz_no_denorms && \
                !nir_is_denorm_preserve(info->float_controls_execution_mode, 32)))'
@@ -99,6 +101,23 @@ denorm_ftz_64 = 'nir_is_denorm_flush_to_zero(info->float_controls_execution_mode
 # means that the replacement expression won't preserve the sign of zero of the
 # result, and so it will be skipped if the matching instruction has the
 # 'signed_zero_preserve' flag set.
+#
+# In addition to <search> and <replace>, the tuple can contain the test status
+# and transform conditions. A transform condition is a C expression using the
+# "shader" (nir_shader *), "options" (nir_shader_compiler_options *), or "info"
+# (shader_info *) variables. If the condition is wrapped in an when(), it can
+# also use variables corresponding to names in the search expression:
+# - variables with a constant ('#<name>') source have <name>_def (nir_def *) and
+#   <name> variable with a double data type if all the variable's sources in the search
+#   expression are float, or the explicit type ('#<name>(type)';
+#   bool for bool and 1-bit values, uint64_t/int64_t for uint/int and double for float).
+# - other variables have a <name> (nir_def *) variable.
+# All variables in the search expression also have <name>_var (nir_match_variable *).
+# When the search expression has constant sources, the condition is run for each
+# component.
+#
+# A tuple can have at most one string transform condition and at most one when()
+# transform condition.
 
 # based on https://web.archive.org/web/20180105155939/http://forum.devmaster.net/t/fast-and-accurate-sine-cosine/9648
 def lowered_sincos(c):
@@ -150,6 +169,11 @@ def add_fabs_fneg(pattern, replacements, commutative = True):
 
         result.append(to_tuple(curr))
     return result
+
+# Convenience function for use in replacement patterns that need to know
+# a->bit_size as a contant value in the replacement.
+def bit_size(a):
+    return ('bit_count', ('ior', a, -1))
 
 optimize_fcanonicalize = [
    # Eliminate all fcanonicalize if we are not required to flush denormals.
@@ -428,19 +452,18 @@ optimizations += [
     # Split fmad better for optimizations. It might get merged to fmad later.
     (('fmad', a, b, c), ('fadd', ('fmul', a, b), c)),
     (('fmadz', a, b, c), ('fadd', ('fmulz', a, b), c)),
+
+
+    # Bitwise operations affecting the sign may be replaced by equivalent
+    # floating point operations, except possibly for denormal
+    # behaviour hence the is_only_used_as_float.
+    (('iand(is_only_used_as_float)', a, '#b(uint)'), ('fabs', a),
+     when('a->bit_size >= 16 && b == BITFIELD64_MASK(a->bit_size - 1)'), TestStatus.UNSUPPORTED),
+    (('ixor(is_only_used_as_float)', a, '#b(uint)'), ('fneg', a),
+     when('a->bit_size >= 16 && b == BITFIELD64_BIT(a->bit_size - 1)'), TestStatus.UNSUPPORTED),
+    (('ior(is_only_used_as_float)', a, '#b(uint)'), ('fneg', ('fabs', a)),
+     when('a->bit_size >= 16 && b == BITFIELD64_BIT(a->bit_size - 1)'), TestStatus.UNSUPPORTED),
 ]
-
-# Bitwise operations affecting the sign may be replaced by equivalent
-# floating point operations, except possibly for denormal
-# behaviour hence the is_only_used_as_float.
-for sz in (16, 32, 64):
-    sign_bit = 1 << (sz - 1)
-
-    optimizations.extend([
-        (('iand(is_only_used_as_float)', f'a@{sz}', sign_bit - 1), ('fabs', a)),
-        (('ixor(is_only_used_as_float)', f'a@{sz}', sign_bit), ('fneg', a)),
-        (('ior(is_only_used_as_float)', f'a@{sz}', sign_bit), ('fneg', ('fabs', a))),
-    ])
 
 # Shorthand for the expansion of just the dot product part of the [iu]dp4a
 # instructions.
@@ -485,6 +508,19 @@ optimizations.extend([
 
    (('udot_2x16_uadd_sat', a, b, c), ('uadd_sat', udot_2x16_a_b, c), '!options->has_dot_2x16'),
    (('sdot_2x16_iadd_sat', a, b, c), ('iadd_sat', sdot_2x16_a_b, c), '!options->has_dot_2x16'),
+])
+
+# Canonicalize shift counts.
+for op in ['ishr', 'ushr', 'ishl', 'urol', 'uror']:
+    optimizations.append(((op, a, '#b(uint)'), (op, a, ('iand', b, ('iadd', bit_size(a), -1))), when('b >= a->bit_size')))
+
+optimizations.extend([
+    (('bfm', '#a(uint)', b), ('bfm', ('iand', a, 31), b), when('a >= 32')),
+    (('bfm', a, '#b(uint)'), ('bfm', a, ('iand', b, 31)), when('b >= 32')),
+    (('ibfe', a, '#b(uint)', c), ('ibfe', a, ('iand', b, 31), c), when('b >= 32')),
+    (('ibfe', a, b, '#c(uint)'), ('ibfe', a, b, ('iand', c, 31)), when('c >= 32')),
+    (('ubfe', a, '#b(uint)', c), ('ubfe', a, ('iand', b, 31), c), when('b >= 32')),
+    (('ubfe', a, b, '#c(uint)'), ('ubfe', a, b, ('iand', c, 31)), when('c >= 32')),
 ])
 
 # Float sizes
@@ -660,9 +696,14 @@ def ubfe_ubfe(a, b, c, d, e):
 
 optimizations.extend([
     # Create bitfield extract from right-shift + and pattern.
-    (('iand@32', ('ushr@32(is_used_once)', a, b), '#c(is_const_bitmask)'),
+    (('iand@32', ('ushr(is_used_once)', a, b), '#c(is_const_bitmask)'),
      ('ubfe', a, b, ('bit_count', c)),
      'options->has_bfe && !options->avoid_ternary_with_two_constants'),
+
+    (('iand@32', ('ishr(is_used_once)', a, '#b(uint)'), '#c(uint,is_const_bitmask)'),
+     ('ubfe', a, b, ('bit_count', c)),
+     'options->has_bfe && !options->avoid_ternary_with_two_constants',
+     when('32 - (b & 0x1f) >= util_bitcount64(c)')),
 
     (('iand@32', ('ushr@32', a, b), ('bfm', c, 0)),
      ('ubfe', a, b, c), 'options->has_bfe'),
@@ -676,6 +717,16 @@ optimizations.extend([
       ('ishl', ('ubfe', a, ('find_lsb', b), ('bit_count', b)), ('isub', ('find_lsb', b), c))),
      'options->has_bfe && !options->avoid_ternary_with_two_constants'),
 
+    (('ishr@32', ('ishl', a, '#b(uint)'), '#c(uint)'),
+     ('ibfe', a, ('isub', ('iand', c, 0x1f), ('iand', b, 0x1f)), ('isub', 32, ('iand', c, 0x1f))),
+     'options->has_bfe && !options->avoid_ternary_with_two_constants',
+     when('(b & 0x1f) <= (c & 0x1f) && (c & 0x1f) != 0')),
+
+    (('ushr@32', ('ishl', a, '#b(uint)'), '#c(uint)'),
+     ('ubfe', a, ('isub', ('iand', c, 0x1f), ('iand', b, 0x1f)), ('isub', 32, ('iand', c, 0x1f))),
+     'options->has_bfe && !options->avoid_ternary_with_two_constants',
+     when('(b & 0x1f) <= (c & 0x1f) && (c & 0x1f) != 0')),
+
     # Collapse two bitfield extracts with constant operands into a single one.
     (('ubfe', ('ubfe', a, '#b', '#c'), '#d', '#e'),
      ubfe_ubfe(a, b, c, d, e)),
@@ -683,6 +734,33 @@ optimizations.extend([
     # Collapse non-zero right-shift into bitfield extract.
     (('ushr@32', ('ubfe', a, '#b', '#c'), '#d(is_5lsb_not_zero)'),
      ubfe_ubfe(a, b, c, d, 31)),
+    (('ishr@32', ('ubfe', a, '#b', '#c'), '#d(is_5lsb_not_zero)'),
+     ubfe_ubfe(a, b, c, d, 31)),
+    (('ubfe', ('ushr', a, '#b(is_5lsb_not_zero)'), '#c', '#d'),
+     ubfe_ubfe(a, b, 31, c, d)),
+
+    (('ibfe', ('ushr', a, '#b(uint)'), '#c(uint)', '#d(uint)'),
+     ('ibfe', a, ('iadd', b, c), d),
+     when('((b & 0x1f) + (c & 0x1f) + (d & 0x1f) <= 32)')),
+
+    (('ibfe', ('ishr', a, '#b(uint)'), '#c(uint)', '#d(uint)'),
+     ('ibfe', a, ('iadd', b, c), d),
+     when('((b & 0x1f) + (c & 0x1f) < 32)')),
+
+    (('ubfe', ('ishr', a, '#b(uint)'), '#c(uint)', '#d(uint)'),
+     ('ubfe', a, ('iadd', b, c), d),
+     when('((b & 0x1f) + (c & 0x1f) + (d & 0x1f) <= 32)')),
+
+    # The matching sign extension and 0 offset bfe case is
+    # trivial.
+    (('ubfe', ('ushr', a, b), 0, c), ('ubfe', a, b, c)),
+    (('ibfe', ('ishr', a, b), 0, c), ('ibfe', a, b, c)),
+
+    # Convert bfe to single shift if possible
+    (('ubfe', a, '#b(uint)', '#c(uint)'), ('ushr', a, b),
+     when('(c & 0x1f) >= (32 - (b & 0x1f))')),
+    (('ibfe', a, '#b(uint)', '#c(uint)'), ('ishr', a, b),
+     when('(c & 0x1f) >= (32 - (b & 0x1f))')),
 ])
 
 for log2 in range(1, 7): # powers of two from 2 to 64
@@ -758,6 +836,18 @@ optimizations.extend([
    (('iand', ('ieq', a, b), ('ine', a, b)), False),
    (('iand', ('ilt', a, b), ('ilt', b, a)), False),
    (('iand', ('ult', a, b), ('ult', b, a)), False),
+
+   (('ixor', ('feq', a, b), ('fneu', a, b)), True),
+   (('ixor', ('flt', 'a(is_a_number)', 'b(is_a_number)'), ('fge', a, b)), True),
+   (('ixor', ('ieq', a, b), ('ine', a, b)), True),
+   (('ixor', ('ilt', a, b), ('ige', a, b)), True),
+   (('ixor', ('ult', a, b), ('uge', a, b)), True),
+
+   (('ior', ('feq', a, b), ('fneu', a, b)), True),
+   (('ior', ('flt', 'a(is_a_number)', 'b(is_a_number)'), ('fge', a, b)), True),
+   (('ior', ('ieq', a, b), ('ine', a, b)), True),
+   (('ior', ('ilt', a, b), ('ige', a, b)), True),
+   (('ior', ('ult', a, b), ('uge', a, b)), True),
 
    (('ieq', 'a', ('inot', 'a')), False),
    (('ine', 'a', ('inot', 'a')), True),
@@ -988,6 +1078,7 @@ optimizations.extend([
    (('bcsel', a, b, a), ('iand', a, b)),
    (('bcsel', a, b, True), ('ior', ('inot', a), b)),
    (('bcsel', a, False, b), ('iand', ('inot', a), b)),
+   (('bcsel', a, ('inot', 'b@1'), b), ('ixor', a, b)),
    (('fmin', a, a), ('fcanonicalize', a)),
    (('fmax', a, a), ('fcanonicalize', a)),
    (('imin', a, a), a),
@@ -2655,20 +2746,17 @@ optimizations.extend([
    # Section 8.8 (Integer Functions) of the GLSL 4.60 spec says:
    #
    #    If bits is zero, the result will be zero.
-   #
-   # These patterns prevent other patterns from generating invalid results
-   # when count is zero.
    (('ubfe', a, b, 0), 0),
    (('ibfe', a, b, 0), 0),
 
-   (('ubfe', a, 0, '#b'), ('iand', a, ('ushr', 0xffffffff, ('ineg', b))), 'true', TestStatus.XFAIL),
+   (('ubfe', a, 0, '#b'), ('iand', a, ('bfm', b, 0))),
 
    (('b2i32', ('ine', ('ubfe', a, b, 1), 0)), ('ubfe', a, b, 1)),
    (('b2i32', ('ine', ('ibfe', a, b, 1), 0)), ('ubfe', a, b, 1)), # ubfe in the replacement is correct
-   (('ine', ('ibfe(is_used_once)', a, '#b', '#c'), 0), ('ine', ('iand', a, ('ishl', ('ushr', 0xffffffff, ('ineg', c)), b)), 0), 'true', TestStatus.XFAIL),
-   (('ieq', ('ibfe(is_used_once)', a, '#b', '#c'), 0), ('ieq', ('iand', a, ('ishl', ('ushr', 0xffffffff, ('ineg', c)), b)), 0), 'true', TestStatus.XFAIL),
-   (('ine', ('ubfe(is_used_once)', a, '#b', '#c'), 0), ('ine', ('iand', a, ('ishl', ('ushr', 0xffffffff, ('ineg', c)), b)), 0), 'true', TestStatus.XFAIL),
-   (('ieq', ('ubfe(is_used_once)', a, '#b', '#c'), 0), ('ieq', ('iand', a, ('ishl', ('ushr', 0xffffffff, ('ineg', c)), b)), 0), 'true', TestStatus.XFAIL),
+   (('ine', ('ibfe(is_used_once)', a, '#b', '#c'), 0), ('ine', ('iand', a, ('bfm', c, b)), 0)),
+   (('ieq', ('ibfe(is_used_once)', a, '#b', '#c'), 0), ('ieq', ('iand', a, ('bfm', c, b)), 0)),
+   (('ine', ('ubfe(is_used_once)', a, '#b', '#c'), 0), ('ine', ('iand', a, ('bfm', c, b)), 0)),
+   (('ieq', ('ubfe(is_used_once)', a, '#b', '#c'), 0), ('ieq', ('iand', a, ('bfm', c, b)), 0)),
 
    (('ine', ('iand(is_used_once)', ('ushr', a, '#b'), '#c'), 0), ('ine', ('iand', a, ('ishl', c, b)), 0)),
    (('ine', ('iand(is_used_once)', ('ishl', a, '#b'), '#c'), 0), ('ine', ('iand', a, ('ushr', c, b)), 0)),
@@ -3713,6 +3801,7 @@ late_optimizations = [
    (('ior', ('flt', a, b), ('flt', b, a)), ('fneo', a, b), 'options->has_fneo_fcmpu'),
    (('flt', 0.0, ('fabs', a)), ('fneo', 0.0, a), 'options->has_fneo_fcmpu'),
 
+   (('iand', ('fneo', 0.0, a), ('flt', '#b(is_a_number)', ('fabs', a))), ('flt', ('fmax', 0.0, b), ('fabs', a))),
 
    # These don't interfere with the previous optimizations which include this
    # in the search expression, because nir_algebraic_impl visits instructions
@@ -3850,6 +3939,9 @@ late_optimizations.extend([
    (('iadd', a, ('ineg', 'b')), ('isub', 'a', 'b'), 'options->has_isub || options->lower_ineg'),
    (('ineg', a), ('isub', 0, a), 'options->lower_ineg'),
    (('iabs', a), ('imax', a, ('ineg', a)), 'options->lower_iabs'),
+
+   (('~fsub(is_only_used_as_float)', ('fadd', a, b), a), b),
+   (('~fadd(is_only_used_as_float)', a, ('fsub', b, a)), b),
 ])
 
 for s in [8, 16, 32, 64]:
@@ -3936,21 +4028,15 @@ late_optimizations.extend([
                            ('fmul', ('ffract', ('fmul', ('ffloor', a), 0.5)), 2.0),
                            0.0))), 'options->lower_fround_even'),
 
-   # A similar operation could apply to any ffma(#a, b, #(-a/2)), but this
-   # particular operation is common for expanding values stored in a texture
-   # from [0,1] to [-1,1].
-   (('~ffma@32', a,  2.0, -1.0), ('flrp', -1.0,  1.0,          a ), '!options->lower_flrp32'),
-   (('~ffma@32', a, -2.0, -1.0), ('flrp', -1.0,  1.0, ('fneg', a)), '!options->lower_flrp32'),
-   (('~ffma@32', a, -2.0,  1.0), ('flrp',  1.0, -1.0,          a ), '!options->lower_flrp32'),
-   (('~ffma@32', a,  2.0,  1.0), ('flrp',  1.0, -1.0, ('fneg', a)), '!options->lower_flrp32'),
-   (('~fmad@32', a,  2.0, -1.0), ('flrp', -1.0,  1.0,          a ), '!options->lower_flrp32'),
-   (('~fmad@32', a, -2.0, -1.0), ('flrp', -1.0,  1.0, ('fneg', a)), '!options->lower_flrp32'),
-   (('~fmad@32', a, -2.0,  1.0), ('flrp',  1.0, -1.0,          a ), '!options->lower_flrp32'),
-   (('~fmad@32', a,  2.0,  1.0), ('flrp',  1.0, -1.0, ('fneg', a)), '!options->lower_flrp32'),
-   (('~fadd@32', ('fmul(is_used_once)',  2.0, a), -1.0), ('flrp', -1.0,  1.0,          a ), '!options->lower_flrp32'),
-   (('~fadd@32', ('fmul(is_used_once)', -2.0, a), -1.0), ('flrp', -1.0,  1.0, ('fneg', a)), '!options->lower_flrp32'),
-   (('~fadd@32', ('fmul(is_used_once)', -2.0, a),  1.0), ('flrp',  1.0, -1.0,          a ), '!options->lower_flrp32'),
-   (('~fadd@32', ('fmul(is_used_once)',  2.0, a),  1.0), ('flrp',  1.0, -1.0, ('fneg', a)), '!options->lower_flrp32'),
+   # b = 2, c = -1 and variants are common for expanding values stored in a
+   # texture from [0,1] to [-1,1]. The addition of the `isnormal(c)` clause
+   # causes the unit tests to be unsupported (instead of passing).
+   (('~ffma@32', a, '#b(float)', '#c(float)'), ('flrp', c, ('fneg', c),          a ), '!options->lower_flrp32', when('isnormal(c) && b == -2.0 * c'), TestStatus.UNSUPPORTED),
+   (('~ffma@32', a, '#b(float)', '#c(float)'), ('flrp', c, ('fneg', c), ('fneg', a)), '!options->lower_flrp32', when('isnormal(c) && b ==  2.0 * c'), TestStatus.UNSUPPORTED),
+   (('~fmad@32', a, '#b(float)', '#c(float)'), ('flrp', c, ('fneg', c),          a ), '!options->lower_flrp32', when('isnormal(c) && b == -2.0 * c'), TestStatus.UNSUPPORTED),
+   (('~fmad@32', a, '#b(float)', '#c(float)'), ('flrp', c, ('fneg', c), ('fneg', a)), '!options->lower_flrp32', when('isnormal(c) && b ==  2.0 * c'), TestStatus.UNSUPPORTED),
+   (('~fadd@32', ('fmul(is_used_once)', a, '#b(float)'), '#c(float)'), ('flrp', c, ('fneg', c),          a ), '!options->lower_flrp32', when('isnormal(c) && b == -2.0 * c'), TestStatus.UNSUPPORTED),
+   (('~fadd@32', ('fmul(is_used_once)', a, '#b(float)'), '#c(float)'), ('flrp', c, ('fneg', c), ('fneg', a)), '!options->lower_flrp32', when('isnormal(c) && b ==  2.0 * c'), TestStatus.UNSUPPORTED),
 
     # flrp(a, b, a)
     # a*(1-a) + b*a
@@ -4033,22 +4119,13 @@ late_optimizations.extend([
    (('fmul(contract)', a, ('ldexp(is_used_once)', 1.0, b)), ('ldexp', a, b), 'options->has_ldexp'),
    (('frcp(contract,ninf)', ('ldexp', 1.0, b)), ('ldexp', 1.0, ('ineg', b)), 'options->has_ldexp'),
 
-   # Section 8.8 (Integer Functions) of the GLSL 4.60 spec says:
-   #
-   #    If bits is zero, the result will be zero.
-   #
-   # These prevent the next two lowerings generating incorrect results when
-   # count is zero.
-   (('ubfe', a, b, 0), 0),
-   (('ibfe', a, b, 0), 0),
-
    # On Intel GPUs, BFE is a 3-source instruction.  Like all 3-source
-   # instructions on Intel GPUs, it cannot have an immediate values as
+   # instructions on Intel GPUs, it cannot have immediate values as
    # sources.  There are also limitations on source register strides.  As a
    # result, it is very easy for 3-source instruction combined with either
    # loads of immediate values or copies from weird register strides to be
    # more expensive than the primitive instructions it represents.
-   (('ubfe', a, '#b', '#c'), ('iand', ('ushr', 0xffffffff, ('ineg', c)), ('ushr', a, b)), 'options->avoid_ternary_with_two_constants', TestStatus.XFAIL), # XFAIL is that ubfe(1,0,0) produces 1 instead of 0
+   (('ubfe', a, '#b', '#c'), ('iand', ('bfm', c, 0), ('ushr', a, b)), 'options->avoid_ternary_with_two_constants'),
 
    # b is the lowest order bit to be extracted and c is the number of bits to
    # extract.  The inner shift removes the bits above b + c by shifting left
@@ -4056,14 +4133,21 @@ late_optimizations.extend([
    # -(b + c).  The outer shift moves the bit that was at b to bit zero.
    # After the first shift, that bit is now at b + (32 - (b + c)) or 32 - c.
    # This means that it must be shifted right by 32 - c or -c bits.
-   (('ibfe', a, '#b', '#c'), ('ishr', ('ishl', a, ('ineg', ('iadd', b, c))), ('ineg', c)), 'options->avoid_ternary_with_two_constants', TestStatus.XFAIL), # XFAIL is that ibfe(1,0,0) produces 1 instead of 0
+   (('ibfe', a, '#b', '#c'),
+    ('bcsel', ('ieq', ('iand', 31, c), 0),
+     0,
+     ('bcsel', ('uge', ('iadd', ('iand', 31, b), ('iand', 31, c)), 32),
+      ('ishr', a, b),
+      ('ishr', ('ishl', a, ('ineg', ('iadd', ('iand', 31, b), ('iand', 31, c)))), ('ineg', c)))),
+    'options->avoid_ternary_with_two_constants'),
 
    # Clean up no-op shifts that may result from the bfe lowerings.
-   (('ishl', a, 0), a),
-   (('ishl', a, -32), a),
    (('ishr', a, 0), a),
-   (('ishr', a, -32), a),
+   (('ishr', 'a@32', -32), a),
    (('ushr', a, 0), a),
+
+   (('bcsel', True, a, b), a),
+   (('bcsel', False, a, b), b),
 
    (('extract_i8', ('extract_i8', a, b), 0), ('extract_i8', a, b)),
    (('extract_i8', ('extract_u8', a, b), 0), ('extract_i8', a, b)),
@@ -4146,7 +4230,7 @@ for s in [16, 32, 64]:
        (('~fadd@{}'.format(s), 1.0, ('fmul(is_used_once)', c , ('fadd', b, -1.0 ))), ('fadd', ('fadd', 1.0, ('fneg', c)), ('fmul', b, c)), 'options->lower_flrp{}'.format(s)),
     ])
 
-for op in ['fadd']:
+for op in ['fadd', 'fmul', 'fmulz']:
     late_optimizations += [
         (('bcsel', a, (op + '(is_used_once)', b, c), (op, b, d)), (op, b, ('bcsel', a, c, d))),
         (('bcsel', a, (op, b, c), (op + '(is_used_once)', b, d)), (op, b, ('bcsel', a, c, d))),

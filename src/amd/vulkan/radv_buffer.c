@@ -52,7 +52,7 @@ radv_create_buffer(struct radv_device *device, const VkBufferCreateInfo *pCreate
    /* reject buffers that are larger than maxBufferSize on Android, which
     * might not have VK_KHR_maintenance4
     */
-   if (pCreateInfo->size > RADV_MAX_MEMORY_ALLOCATION_SIZE)
+   if (pCreateInfo->size > radv_max_allocation_size(pdev))
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 #endif
 

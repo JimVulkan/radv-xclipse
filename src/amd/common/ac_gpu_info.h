@@ -232,8 +232,10 @@ struct ac_compiler_info {
    /* GFX6-GFX12, except GFX9: SMEM loads on NULL PRT page don't work. */
    uint32_t has_smem_with_null_prt_bug : 1;
    uint32_t has_desc_resource_level : 1;
+   /* Xclipse: keep 16-bit ALU scalar, packed math is slower than two scalar operations. */
+   uint32_t scalar_16bit_alu : 1;
 
-   uint32_t reserved : 2;
+   uint32_t reserved : 1;
 };
 
 /* Samsung Xclipse variants: same pci_id 0x73A0, sgpu kernel, ioctl ABI and shader core design;
@@ -270,6 +272,9 @@ struct ac_xclipse_pbb {
    uint32_t cntl_2;            /* PA_SC_BINNER_CNTL_2: sub-batch binning, ping-pong bin order */
    bool on;                    /* use it unless RADV_XCLIPSE_PBB says otherwise; a row whose
                                 * cntl_1 is 0 has no vendor values */
+   unsigned bin_size_y;        /* bin height when it differs from bin_size; 0 = square */
+   unsigned zpp_max;           /* ZPP on for direct, non-instanced draws of at most this many
+                                * vertices (RADV_XCLIPSE_ZPP); 0 = ZPP off */
 };
 
 struct ac_xclipse_chip {
@@ -595,11 +600,21 @@ const struct ac_xclipse_pbb *ac_xclipse_pbb(const struct radeon_info *info);
 bool ac_xclipse_full_db_flush(const struct radeon_info *info);
 bool ac_xclipse_mesh_shaders(const struct radeon_info *info);
 bool ac_xclipse_legacy_sync(const struct radeon_info *info);
+bool ac_xclipse_fmask(const struct radeon_info *info);
 #define AC_XCLIPSE_SPI11_GS_RSRC4     0x1
 #define AC_XCLIPSE_SPI11_PS_LDS_GROUP 0x2
 unsigned ac_xclipse_spi11(const struct radeon_info *info);
 int ac_xclipse_gs_cu_en(void);
 unsigned ac_xclipse_texture_filter_opt(void);
+bool ac_xclipse_filter3d(void);
+/* debug.radv_xclipse_kill: bisect mask that switches off Xclipse codegen/texture deviations. */
+#define AC_XCLIPSE_KILL_MINLOD     0x2
+#define AC_XCLIPSE_KILL_GATHER_OFF 0x4
+#define AC_XCLIPSE_KILL_MINMAX     0x8
+#define AC_XCLIPSE_KILL_PERF_MOD   0x10
+#define AC_XCLIPSE_KILL_NEAREST    0x20
+#define AC_XCLIPSE_KILL_TEX16      0x40
+unsigned ac_xclipse_kill(void);
 int ac_get_gs_table_depth(enum amd_gfx_level gfx_level, enum radeon_family family);
 void ac_get_raster_config(const struct radeon_info *info, uint32_t *raster_config_p,
                           uint32_t *raster_config_1_p, uint32_t *se_tile_repeat_p);

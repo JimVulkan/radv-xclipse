@@ -102,6 +102,9 @@ gfx10_copy_shader_query_gfx(struct radv_cmd_buffer *cmd_buffer, bool use_gds, ui
 
    radv_emit_cache_flush(cmd_buffer, false);
 
+   if (pdev->shader_query_mem)
+      use_gds = false;
+
    if (use_gds) {
       src_sel = COPY_DATA_GDS;
       src_va = src_offset;
@@ -648,7 +651,7 @@ radv_begin_pipeline_stat_query(struct radv_cmd_buffer *cmd_buffer, struct radv_q
       }
 
       /* Record that the command buffer needs GDS. */
-      cmd_buffer->queue_state.gds_needed = true;
+      cmd_buffer->queue_state.gds_needed |= !pdev->shader_query_mem;
 
       if (!cmd_buffer->state.active_emulated_pipeline_queries)
          cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
@@ -913,7 +916,7 @@ radv_alloc_shader_query_buf(struct radv_cmd_buffer *cmd_buffer)
    unsigned offset;
    void *ptr;
 
-   assert(pdev->info.gfx_level >= GFX11);
+   assert(pdev->shader_query_mem);
 
    if (cmd_buffer->state.shader_query_buf_va)
       return;
@@ -1297,7 +1300,7 @@ radv_begin_pg_query(struct radv_cmd_buffer *cmd_buffer, struct radv_query_pool *
          ac_emit_cp_write_data_imm(cs->b, V_371_MICRO_ENGINE, va + 36, 0x80000000);
 
          /* Record that the command buffer needs GDS. */
-         cmd_buffer->queue_state.gds_needed = true;
+         cmd_buffer->queue_state.gds_needed |= !pdev->shader_query_mem;
 
          if (!cmd_buffer->state.active_emulated_prims_gen_queries)
             cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
@@ -1502,7 +1505,7 @@ radv_begin_ms_prim_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va)
       ac_emit_cp_write_data_imm(cs->b, V_371_MICRO_ENGINE, va + 4, 0x80000000);
 
       /* Record that the command buffer needs GDS. */
-      cmd_buffer->queue_state.gds_needed = true;
+      cmd_buffer->queue_state.gds_needed |= !pdev->shader_query_mem;
 
       if (!cmd_buffer->state.active_emulated_prims_gen_queries)
          cmd_buffer->state.dirty |= RADV_CMD_DIRTY_SHADER_QUERY;
@@ -1816,6 +1819,9 @@ radv_create_query_pool(struct radv_device *device, const VkQueryPoolCreateInfo *
    pool->uses_shader_query_buf =
       pdev->info.gfx_level >= GFX11 && (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ||
                                         pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT);
+   /* Xclipse: the emulated (shader-counted) queries use the memory buffer, not GDS. */
+   if (pdev->shader_query_mem && pool->uses_emulated_queries)
+      pool->uses_shader_query_buf = true;
 
    switch (pCreateInfo->queryType) {
    case VK_QUERY_TYPE_OCCLUSION:

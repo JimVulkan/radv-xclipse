@@ -11,6 +11,7 @@
 #include "radv_pipeline.h"
 #include "meta/radv_meta.h"
 #include "nir/nir.h"
+#include "nir/nir_builder.h"
 #include "nir/radv_nir.h"
 #include "tools/radv_rmv.h"
 #include "util/u_atomic.h"
@@ -250,11 +251,146 @@ non_uniform_access_callback(const nir_src *src, void *_)
    return nir_chase_binding(*src).success ? 0x2 : 0x3;
 }
 
+static bool
+is_float_atomic(const nir_intrinsic_instr *intr)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_ssbo_atomic:
+   case nir_intrinsic_shared_atomic:
+   case nir_intrinsic_global_atomic:
+   case nir_intrinsic_task_payload_atomic:
+   case nir_intrinsic_bindless_image_atomic:
+      break;
+   default:
+      return false;
+   }
+   switch (nir_intrinsic_atomic_op(intr)) {
+   case nir_atomic_op_fadd:
+   case nir_atomic_op_fmin:
+   case nir_atomic_op_fmax:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+xclipse_atomic_is_native(const nir_instr *instr, const void *data)
+{
+   return !is_float_atomic(nir_instr_as_intrinsic((nir_instr *)instr));
+}
+
+/* 64-bit fmin/fmax with integer ops only. Doubles order like sign-magnitude integers, so map
+ * them to an unsigned key (negative: invert all bits; positive: set the sign bit) and compare
+ * keys. -0 < +0. A NaN operand loses to a number, as fmin/fmax require.
+ */
+static bool
+lower_f64_minmax_to_int(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if ((alu->op != nir_op_fmin && alu->op != nir_op_fmax) || alu->def.bit_size != 64 ||
+       alu->def.num_components != 1)
+      return false;
+
+   b->cursor = nir_before_instr(&alu->instr);
+   nir_def *x = nir_ssa_for_alu_src(b, alu, 0);
+   nir_def *y = nir_ssa_for_alu_src(b, alu, 1);
+   nir_def *sign = nir_imm_int64(b, INT64_MIN);
+   nir_def *abs_mask = nir_imm_int64(b, INT64_MAX);
+   nir_def *inf = nir_imm_int64(b, 0x7ff0000000000000ll);
+
+   nir_def *x_nan = nir_ult(b, inf, nir_iand(b, x, abs_mask));
+   nir_def *y_nan = nir_ult(b, inf, nir_iand(b, y, abs_mask));
+   nir_def *kx = nir_bcsel(b, nir_ilt_imm(b, x, 0), nir_inot(b, x), nir_ior(b, x, sign));
+   nir_def *ky = nir_bcsel(b, nir_ilt_imm(b, y, 0), nir_inot(b, y), nir_ior(b, y, sign));
+   nir_def *take_y = alu->op == nir_op_fmax ? nir_ult(b, kx, ky) : nir_ult(b, ky, kx);
+   take_y = nir_iand(b, nir_ior(b, take_y, x_nan), nir_inot(b, y_nan));
+
+   nir_def_replace(&alu->def, nir_bcsel(b, take_y, y, x));
+   return true;
+}
+
+/* The descriptors are already lowered here, so src[0] is the buffer descriptor itself. */
+static bool
+lower_buf_image_load(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_bindless_image_load ||
+       nir_intrinsic_image_dim(intr) != GLSL_SAMPLER_DIM_BUF)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *res = nir_load_buffer_amd(b, intr->def.num_components, intr->def.bit_size, intr->src[0].ssa, zero,
+                                      zero, nir_channel(b, intr->src[1].ssa, 0), .memory_modes = nir_var_image,
+                                      .access = nir_intrinsic_access(intr) | ACCESS_USES_FORMAT_AMD,
+                                      .dest_type = nir_intrinsic_dest_type(intr));
+   nir_def_replace(&intr->def, res);
+   return true;
+}
+
+/* Xclipse runs the GFX11 ISA, but its float atomics do not work: buffer_atomic_fmax leaves memory
+ * unchanged and returns 0, the *_x2 slots do the same, and image_atomic_fmin/fmax and the LDS
+ * float ops are absent or wrong (probe/gfx/f64mm, CTS). Every float atomic becomes a load plus a
+ * compare-and-swap loop. In a fragment shader the loop is skipped for helper invocations: their
+ * swap does not execute, so they would never see it succeed.
+ */
+static bool
+radv_nir_lower_xclipse_float_atomics(nir_shader *nir)
+{
+   bool progress = false;
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      nir_foreach_function_impl (impl, nir) {
+         struct util_dynarray list;
+         util_dynarray_init(&list, NULL);
+         nir_foreach_block (block, impl) {
+            nir_foreach_instr (instr, block) {
+               if (instr->type == nir_instr_type_intrinsic && is_float_atomic(nir_instr_as_intrinsic(instr)))
+                  util_dynarray_append(&list, nir_instr_as_intrinsic(instr));
+            }
+         }
+
+         nir_builder b = nir_builder_create(impl);
+         util_dynarray_foreach (&list, nir_intrinsic_instr *, p) {
+            nir_intrinsic_instr *intr = *p;
+            b.cursor = nir_before_instr(&intr->instr);
+            nir_push_if(&b, nir_inot(&b, nir_is_helper_invocation(&b, 1)));
+            nir_instr_remove(&intr->instr);
+            nir_builder_instr_insert(&b, &intr->instr);
+            nir_pop_if(&b, NULL);
+            nir_def *res = nir_if_phi(&b, &intr->def, nir_undef(&b, intr->def.num_components, intr->def.bit_size));
+            /* Every use but the phi's own source moves to the phi. */
+            nir_foreach_use_including_if_safe (use, &intr->def) {
+               if (nir_src_is_if(use) || nir_src_use_instr(use) != nir_def_instr(res))
+                  nir_src_rewrite(use, res);
+            }
+         }
+
+         progress |= nir_progress(util_dynarray_num_elements(&list, nir_intrinsic_instr *) > 0, impl,
+                                  nir_metadata_none);
+         util_dynarray_fini(&list);
+      }
+   }
+
+   if (!nir_lower_atomics(nir, xclipse_atomic_is_native))
+      return progress;
+
+   /* The loops compute fmin/fmax in the shader, and a 64-bit one would be an fp64 ALU op. The
+    * vendor driver exposes no shaderFloat64 here, and one run of v_max_f64 feeding a cmpswap_x2
+    * hung (f64mm V2, not reproduced or explained), so do those on the bit patterns instead.
+    */
+   nir_shader_alu_pass(nir, lower_f64_minmax_to_int, nir_metadata_control_flow, NULL);
+   /* A loop on a texel buffer starts with a bindless_image_load, which ACO does not take. */
+   nir_shader_intrinsics_pass(nir, lower_buf_image_load, nir_metadata_control_flow, NULL);
+   return true;
+}
+
 void
 radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struct radv_graphics_state_key *gfx_state,
                      struct radv_shader_stage *stage)
 {
    enum amd_gfx_level gfx_level = compiler_info->ac->gfx_level;
+   uint8_t (*vectorize_cb)(const nir_instr *, const void *) =
+      compiler_info->ac->scalar_16bit_alu ? ac_nir_opt_vectorize_scalar16_cb : ac_nir_opt_vectorize_cb;
    const bool use_llvm = compiler_info->key.use_llvm;
    bool progress;
 
@@ -377,7 +513,13 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
     */
    NIR_PASS(_, stage->nir, radv_nir_lower_descriptors, compiler_info, stage);
 
-   NIR_PASS(_, stage->nir, nir_lower_alu_width, ac_nir_opt_vectorize_cb, &gfx_level);
+   if (compiler_info->hw.gfx11_isa)
+      NIR_PASS(_, stage->nir, radv_nir_lower_xclipse_float_atomics);
+
+   if (compiler_info->key.xclipse_filter3d)
+      NIR_PASS(_, stage->nir, radv_nir_lower_xclipse_filter, compiler_info);
+
+   NIR_PASS(_, stage->nir, nir_lower_alu_width, vectorize_cb, &gfx_level);
 
    nir_move_options sink_opts = nir_move_const_undef | nir_move_copies | nir_dont_move_byte_word_vecs;
 
@@ -592,7 +734,8 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
          .opt_srcs_options = opt_srcs_options,
       };
       bool run_copy_prop = false;
-      NIR_PASS(run_copy_prop, stage->nir, nir_opt_16bit_tex_image, &opt_16bit_options);
+      if (!(compiler_info->hw.gfx11_isa && (ac_xclipse_kill() & AC_XCLIPSE_KILL_TEX16)))
+         NIR_PASS(run_copy_prop, stage->nir, nir_opt_16bit_tex_image, &opt_16bit_options);
 
       /* Optimizing 16bit texture/image dests leaves scalar moves that need to be removed
        * before the next alu nir_lower_alu_width, otherwise we might end up with invalid swizzles
@@ -605,12 +748,12 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
       }
 
       if (!stage->key.optimisations_disabled) {
-         NIR_PASS(_, stage->nir, nir_opt_vectorize, ac_nir_opt_vectorize_cb, &gfx_level);
+         NIR_PASS(_, stage->nir, nir_opt_vectorize, vectorize_cb, &gfx_level);
       }
    }
 
    /* cleanup passes */
-   NIR_PASS(_, stage->nir, nir_lower_alu_width, ac_nir_opt_vectorize_cb, &gfx_level);
+   NIR_PASS(_, stage->nir, nir_lower_alu_width, vectorize_cb, &gfx_level);
 
    NIR_PASS(_, stage->nir, nir_lower_load_const_to_scalar);
    NIR_PASS(_, stage->nir, nir_opt_copy_prop);

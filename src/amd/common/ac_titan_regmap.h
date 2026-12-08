@@ -39,6 +39,16 @@ int ac_xclipse_runcheck(void);
 /* Set once at device init when the chip is CHIP_TITAN. A global because
  * __ac_cmdbuf_set_reg_seq() has no device pointer; assumes one GPU per process. */
 extern bool ac_titan_regmap_active;
+
+/* The context and SH maps as tables, built by ac_titan_regmap_set_level() from ac_titan_ctx_dw()
+ * and ac_titan_sh_dw() (the map is fixed once the level, kernel-map level and overrides are read).
+ * Every register write goes through the remap; a switch per write cost about 2% of draw
+ * recording. ac_titan_runcheck_on: RADV_XCLIPSE_RUNCHECK, read once there too. */
+#define AC_TITAN_CTX_DWORDS ((SI_CONTEXT_REG_END - SI_CONTEXT_REG_OFFSET) / 4)
+#define AC_TITAN_SH_DWORDS  ((SI_SH_REG_END - SI_SH_REG_OFFSET) / 4)
+extern uint16_t ac_titan_ctx_tab[AC_TITAN_CTX_DWORDS];
+extern uint16_t ac_titan_sh_tab[AC_TITAN_SH_DWORDS];
+extern bool ac_titan_runcheck_on;
 extern uint32_t ac_titan_regmap_hits;   /* remapped writes (proves the arm engaged) */
 
 /* RADV_XCLIPSE_TITAN: how much of the map to apply. Levels are cumulative, so a regression can be
@@ -444,9 +454,9 @@ ac_titan_remap_dw(uint32_t base, uint32_t dw)
       return dw;
 
    if (base == SI_CONTEXT_REG_OFFSET)
-      out = ac_titan_ctx_dw(dw);
+      out = dw < AC_TITAN_CTX_DWORDS ? ac_titan_ctx_tab[dw] : ac_titan_ctx_dw(dw);
    else if (base == SI_SH_REG_OFFSET)
-      out = ac_titan_sh_dw(dw);
+      out = dw < AC_TITAN_SH_DWORDS ? ac_titan_sh_tab[dw] : ac_titan_sh_dw(dw);
    else if (base == CIK_UCONFIG_REG_OFFSET && ac_titan_kmap_level() >= 3)
       out = ac_titan_kmap_ucfg(dw);
 
@@ -466,10 +476,7 @@ static inline void
 ac_titan_check_run(uint32_t base, uint32_t dw, uint32_t num)
 {
    /* RADV_XCLIPSE_RUNCHECK=1 enables (a map lookup per register of every run). */
-   static int enabled = -1;
-   if (enabled < 0)
-      enabled = ac_xclipse_runcheck() != 0;
-   if (!enabled || !ac_titan_regmap_active || num < 2)
+   if (__builtin_expect(!ac_titan_runcheck_on, 1) || num < 2)
       return;
 
    /* Deliberate reshapes: the viewport array at PA_CL_VPORT_XSCALE is emitted GFX12-style on

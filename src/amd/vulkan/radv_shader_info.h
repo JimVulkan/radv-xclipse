@@ -215,6 +215,7 @@ struct radv_shader_info {
       bool force_disable_vrs : 1;
       bool allow_flat_shading : 1;
       bool disallow_force_vrs_per_vertex : 1;
+      bool xclipse_vrs_safe : 1; /* Coarse shading cannot change what this shader writes or reads back. */
       bool selects_frag_coord_xy_dynamically : 1;
       bool selects_quad_pos_dynamically : 1;
       bool selects_sample_mask_in_dynamically : 1;

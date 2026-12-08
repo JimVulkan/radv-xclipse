@@ -8,3 +8,4 @@
 docs/relnotes/new_features.txt merge=union
 *.sh text eol=lf
 *.cmd text eol=crlf
+*.profdata binary

@@ -81,6 +81,7 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
       xclipse_920 || (options->gfx_level >= GFX11 && options->family == CHIP_TITAN);
    program->gfx10_4_fmask = xclipse_920;
    program->gfx10_sendmsg = xclipse_920;
+   program->gfx10_pk_fmac_inline = xclipse_920;
    program->gfx10_nsa = xclipse_920;
    program->wave_size = info->wave_size;
    program->lane_mask = program->wave_size == 32 ? s1 : s2;
@@ -136,8 +137,10 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
    program->dev.has_desc_resource_level = options->compiler_info->has_desc_resource_level;
    program->dev.has_vopd = options->has_vopd;
    program->dev.no_delay_alu = options->no_delay_alu;
+   program->dev.no_trans_use_hazard = options->no_trans_use_hazard;
    program->dev.no_permlane64 = options->no_permlane64;
    program->dev.ldsdir_valu_drain = options->ldsdir_valu_drain;
+   program->dev.vcmpx_exec_war = options->vcmpx_exec_war;
 
    if (program->gfx_level >= GFX12) {
       program->dev.scratch_global_offset_min = -8388608;

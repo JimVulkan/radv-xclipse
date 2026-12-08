@@ -129,6 +129,7 @@ enum radv_meta_object_key_type {
    RADV_META_OBJECT_KEY_QUERY_PRIMS_GEN,
    RADV_META_OBJECT_KEY_QUERY_MESH_PRIMS_GEN,
    RADV_META_OBJECT_KEY_XCLIPSE_MESH_TASKS_CS,
+   RADV_META_OBJECT_KEY_XCLIPSE_FMT96_CS,
    RADV_META_OBJECT_KEY_BVH_COPY,
    RADV_META_OBJECT_KEY_BVH_COPY_BLAS_ADDRS,
    RADV_META_OBJECT_KEY_BVH_ENCODE,
@@ -459,6 +460,9 @@ radv_get_image_stride_for_96bit(const struct radv_device *device, const struct r
 
    return stride;
 }
+
+/* Refreshes radv_image::xclipse_fmt96 from the image after a GPU write to it; no-op without one. */
+void radv_xclipse_fmt96_refresh(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image);
 
 void radv_xclipse_convert_mesh_tasks(struct radv_cmd_buffer *cmd_buffer, uint64_t src_va, uint32_t stride,
                                      uint64_t count_va, uint32_t max_count, bool task, uint64_t dst_va);

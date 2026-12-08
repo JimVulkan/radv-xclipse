@@ -165,6 +165,9 @@ struct aco_compiler_options {
    bool has_vopd;
    /* Do not emit s_delay_alu: an RDNA3 hardware feature. The vendor compiler emits none here. */
    bool no_delay_alu;
+   /* Skip the GFX11 VALUTransUseHazard depctr after transcendentals. The 540's vendor compiler
+    * reads a v_sin result one VALU later with only s_delay_alu TRANS32_DEP in between. */
+   bool no_trans_use_hazard;
    /* No v_permlane64_b32 (RDNA3 hardware): on the Xclipse it reads 0, so a wave64 shuffle or
     * rotate across the two 32-lane halves returned 0 (sgprobe 64; flicker in Eden). Cross-half
     * wave64 permutes use the per-lane readlane emulation instead. */
@@ -175,6 +178,11 @@ struct aco_compiler_options {
     * (paulowesll/mesa a0191be5f8: a flat input returned a v_min3_f32 result issued 7 VALUs
     * earlier). */
    bool ldsdir_valu_drain;
+   /* Mitigate the RDNA2 VcmpxExecWARHazard (a VALU writing exec after a non-VALU read it) in the
+    * GFX11 hazard pass: the Xclipse 920 core is RDNA2 under the GFX11 encoding. Without it a
+    * compare-and-swap loop (v_cmpx after buffer_atomic_cmpswap, s_andn2 exec at the latch) hung
+    * the GPU in about 4 of 5 runs of probe/gfx/f64mm; with it, 8 of 8 passed. */
+   bool vcmpx_exec_war;
    /* Global/scratch immediate offsets are 12-bit signed (-2048..2047) as on RDNA2, although the
     * GFX11 encoding has a 13-bit field. Measured on the Xclipse 920 (probe/gfx/rt/goffprobe): a
     * global access at +2800 or +4092 lands 4 KiB low. */

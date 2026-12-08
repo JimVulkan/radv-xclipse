@@ -162,4 +162,19 @@ bool radv_format_pack_clear_color(VkFormat format, uint32_t clear_vals[2], VkCle
 bool radv_dcc_formats_compatible(enum amd_gfx_level gfx_level, VkFormat format1, VkFormat format2,
                                  bool *sign_reinterpret);
 
+/* Xclipse: the pipe format whose hardware 422 format (GB_GR/BG_RG) samples a Vulkan 422 format once
+ * R and B are swapped, or PIPE_FORMAT_NONE. */
+static inline enum pipe_format
+radv_xclipse_422_format(VkFormat format)
+{
+   switch (format) {
+   case VK_FORMAT_G8B8G8R8_422_UNORM:
+      return PIPE_FORMAT_G8R8_G8B8_UNORM;
+   case VK_FORMAT_B8G8R8G8_422_UNORM:
+      return PIPE_FORMAT_R8G8_B8G8_UNORM;
+   default:
+      return PIPE_FORMAT_NONE;
+   }
+}
+
 #endif /* RADV_FORMATS_H */

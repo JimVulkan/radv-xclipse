@@ -205,8 +205,25 @@ radv_fill_memory_internal(struct radv_cmd_buffer *cmd_buffer, const struct radv_
    info.clear_value[0] = value;
    info.clear_value_size = sizeof(uint32_t);
 
-   const bool use_compute = radv_prepare_cs_clear_copy_buffer(cmd_buffer, &options, &info, &dispatch);
+   bool use_compute = radv_prepare_cs_clear_copy_buffer(cmd_buffer, &options, &info, &dispatch);
    uint32_t flush_bits = 0;
+
+   /* Xclipse 530: image metadata fills (HTILE, DCC and CMASK initialisation and fast clears) of up
+    * to 1 MiB go through CP DMA instead of a compute dispatch. A depth attachment that starts each
+    * render pass in LAYOUT_UNDEFINED has its HTILE re-initialised every pass; on the A55 300 64x64
+    * passes take 4.36-4.44 ms instead of 4.72-4.80 (vendor 4.25), full-screen passes 2.10-2.16
+    * instead of 2.16-2.23, nothing measured slower (2026-12-05). Not on the 920, where CP DMA makes
+    * the same 300 passes 3.04 ms instead of 1.86. RADV_XCLIPSE_CPDMA_META=0/1 overrides it. */
+   if (use_compute && image && size <= 1024 * 1024 && dispatch.cpdma_supported) {
+      const struct radv_physical_device *pdev = radv_device_physical(device);
+      static int cpdma_meta = -1;
+      if (unlikely(cpdma_meta < 0)) {
+         const char *e = getenv("RADV_XCLIPSE_CPDMA_META");
+         cpdma_meta = e && e[0] ? e[0] == '1' : pdev->info.xclipse_model == AC_XCLIPSE_530;
+      }
+      if (cpdma_meta && pdev->info.xclipse_model != AC_XCLIPSE_NONE)
+         use_compute = false;
+   }
 
    if (use_compute) {
       radv_compute_fill_memory(cmd_buffer, &options, &dispatch);

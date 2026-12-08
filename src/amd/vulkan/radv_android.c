@@ -611,6 +611,58 @@ radv_select_android_external_format(const void *next, VkFormat default_format)
    return default_format;
 }
 
+#if RADV_SUPPORT_ANDROID_HARDWARE_BUFFER
+/* vk_android_get_ahb_layout_fds() failed (the stub build only has the fallback gralloc, which cannot
+ * read Samsung's handles). Without a layout RADV would pick its own tiled/compressed layout while the
+ * compositor reads the buffer as linear rows: a black or scrambled image. Samsung gralloc allocates
+ * single-plane RGB buffers linearly, so synthesize LINEAR with the row stride the AHB reports (the
+ * same assumption as radv_anb_synth_linear_layout() for swapchain buffers). Multi-planar (YUV)
+ * formats keep the old behaviour. Returns true when the layout was filled in. */
+static bool
+radv_ahb_synth_linear_layout(struct AHardwareBuffer *buffer, const VkImageCreateInfo *info, uint64_t alloc_size,
+                             VkImageDrmFormatModifierExplicitCreateInfoEXT *mod_info, VkSubresourceLayout *layouts)
+{
+   if (vk_format_get_plane_count(info->format) != 1 || vk_format_is_compressed(info->format) ||
+       info->mipLevels != 1 || info->arrayLayers != 1)
+      return false;
+
+   AHardwareBuffer_Desc desc;
+   AHardwareBuffer_describe(buffer, &desc);
+   const uint32_t bpe = vk_format_get_blocksize(info->format);
+   uint64_t row_pitch = (uint64_t)desc.stride * bpe;
+   /* Samsung's gralloc can report stride 0 here: read it from the private handle like the
+    * swapchain path does. */
+   if (bpe && desc.stride < info->extent.width) {
+      const native_handle_t *hnd = AHardwareBuffer_getNativeHandle(buffer);
+      u_gralloc_xclipse_dump("radv-ahb", hnd);
+      row_pitch = hnd && hnd->numFds ? radv_anb_derive_stride_bytes(hnd, info, hnd->data[0], bpe) : 0;
+   }
+   if (!bpe || row_pitch < (uint64_t)info->extent.width * bpe || row_pitch * info->extent.height > alloc_size) {
+      mesa_loge("[AHB] gralloc layout query failed and the AHB stride does not fit (stride %u px, %ux%u, "
+                "%u B/px, BO %" PRIu64 " B): using RADV's own layout",
+                desc.stride, info->extent.width, info->extent.height, bpe, alloc_size);
+      return false;
+   }
+
+   layouts[0] = (VkSubresourceLayout){.offset = 0, .size = 0, .rowPitch = row_pitch};
+   *mod_info = (VkImageDrmFormatModifierExplicitCreateInfoEXT){
+      .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
+      .drmFormatModifier = DRM_FORMAT_MOD_LINEAR,
+      .drmFormatModifierPlaneCount = 1,
+      .pPlaneLayouts = layouts,
+   };
+   static bool announced = false;
+   if (!announced) {
+      announced = true;
+      if (ac_xclipse_log_level() >= 1)
+         mesa_logi("[AHB] gralloc layout query failed -- SYNTHESIZED a linear layout, rowPitch=%" PRIu64
+                   " B (AHB stride %u px, format %u, usage 0x%" PRIx64 ")",
+                   row_pitch, desc.stride, desc.format, (uint64_t)desc.usage);
+   }
+   return true;
+}
+#endif
+
 VkResult
 radv_import_ahb_memory(struct radv_device *device, struct radv_device_memory *mem, unsigned priority)
 {
@@ -647,6 +699,8 @@ radv_import_ahb_memory(struct radv_device *device, struct radv_device_memory *me
       int plane_fds[RADV_ANDROID_MAX_PLANES] = {0};
       result = vk_android_get_ahb_layout_fds(buffer, &mod_info, layouts, RADV_ANDROID_MAX_PLANES, plane_fds);
       if (result == VK_SUCCESS)
+         mod_info_p = &mod_info;
+      else if (radv_ahb_synth_linear_layout(buffer, create_info.vk_info, alloc_size, &mod_info, layouts))
          mod_info_p = &mod_info;
 
       /* Planes in a dma-buf of their own (Samsung NV12M) get their own BO, and the image is made

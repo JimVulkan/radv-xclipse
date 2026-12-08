@@ -62,6 +62,16 @@ cpu = 'aarch64'
 endian = 'little'
 EOF
 
+# PGO: pgo/radv.profdata was trained on this exact source (Xclipse 920, probes and CTS subsets).
+# Built with ThinLTO as it was measured. NO_PGO=1 builds without both.
+FLAGS="'-march=armv8.2-a'"
+LTO=
+if [ -f pgo/radv.profdata ] && [ -z "${NO_PGO:-}" ]; then
+   case "$HOST" in windows-*) PROF="$(pwd -W)/pgo/radv.profdata" ;; *) PROF="$(pwd)/pgo/radv.profdata" ;; esac
+   FLAGS="$FLAGS, '-fprofile-use=$PROF', '-Wno-profile-instr-unprofiled', '-Wno-profile-instr-out-of-date', '-Wno-backend-plugin'"
+   LTO="-Db_lto=true -Db_lto_mode=thin -Dallow-broken-lto=true"
+fi
+
 if [ ! -f "$BUILD/build.ninja" ]; then
    meson setup "$BUILD" --cross-file "$BUILD/cross.ini" \
       -Dbuildtype=debugoptimized -Db_ndebug=true \
@@ -72,7 +82,7 @@ if [ ! -f "$BUILD/build.ninja" ]; then
       -Dglx=disabled -Dgbm=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled \
       -Dallow-fallback-for=libdrm,perfetto --force-fallback-for=expat,libdrm,zlib \
       -Dlibdrm:default_library=static -Dexpat:default_library=static -Dzlib:default_library=static \
-      -Dc_args=-march=armv8.2-a -Dcpp_args=-march=armv8.2-a
+      $LTO "-Dc_args=[$FLAGS]" "-Dcpp_args=[$FLAGS]"
 fi
 
 ninja -C "$BUILD" src/amd/vulkan/libvulkan_radeon.so

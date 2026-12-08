@@ -126,6 +126,28 @@ radv_emit_cp_dma(struct radv_cmd_buffer *cmd_buffer, uint64_t dst_va, uint64_t s
  * | GFX12           | -         | yes  | MALL              |
  *
  */
+/* No CP DMA prefetches on the Xclipse 940: its CP's ME stops on the next CP DMA that waits for
+ * earlier ones after these no-write-confirm prefetches (Eden froze within minutes of resource
+ * loads; JimVulkan/radv-xclipse PR #6), and the vendor never prefetches shaders on the graphics
+ * queue. debug.radv_xclipse_nopf 1/0 (or RADV_XCLIPSE_NOPF) overrides on any Xclipse. The bind
+ * sites test this too, so these chips do not walk the prefetch path on every draw. */
+bool
+radv_cp_dma_prefetch_off(const struct radv_device *device)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   static int nopf = -1;
+   if (nopf < 0) {
+      const char *e = getenv("RADV_XCLIPSE_NOPF");
+      nopf = e && e[0] ? e[0] != '0' : ac_xclipse_chip_info(&pdev->info)->no_cp_dma_prefetch;
+#ifdef __ANDROID__
+      char v[PROP_VALUE_MAX] = {0};
+      if (!(e && e[0]) && __system_property_get("debug.radv_xclipse_nopf", v) > 0 && v[0])
+         nopf = v[0] != '0';
+#endif
+   }
+   return nopf;
+}
+
 void
 radv_cs_cp_dma_prefetch(const struct radv_device *device, struct radv_cmd_stream *cs, uint64_t va, unsigned size)
 {
@@ -139,21 +161,7 @@ radv_cs_cp_dma_prefetch(const struct radv_device *device, struct radv_cmd_stream
 
    assert(size <= cp_dma_max_byte_count(pdev));
 
-   /* No CP DMA prefetches on the Xclipse 940: its CP's ME stops on the next CP DMA that waits for
-    * earlier ones after these no-write-confirm prefetches (Eden froze within minutes of resource
-    * loads; JimVulkan/radv-xclipse PR #6), and the vendor never prefetches shaders on the graphics
-    * queue. debug.radv_xclipse_nopf 1/0 (or RADV_XCLIPSE_NOPF) overrides on any Xclipse. */
-   static int nopf = -1;
-   if (nopf < 0) {
-      const char *e = getenv("RADV_XCLIPSE_NOPF");
-      nopf = e && e[0] ? e[0] != '0' : ac_xclipse_chip_info(&pdev->info)->no_cp_dma_prefetch;
-#ifdef __ANDROID__
-      char v[PROP_VALUE_MAX] = {0};
-      if (!(e && e[0]) && __system_property_get("debug.radv_xclipse_nopf", v) > 0 && v[0])
-         nopf = v[0] != '0';
-#endif
-   }
-   if (nopf)
+   if (radv_cp_dma_prefetch_off(device))
       return;
 
    radeon_check_space(ws, cs->b, 9);

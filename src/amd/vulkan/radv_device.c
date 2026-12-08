@@ -1155,6 +1155,16 @@ radv_device_is_cache_disabled(const struct radv_device *device)
    return false;
 }
 
+/* The 920 and the 530 ignore the T# MIN_LOD and return garbage from image_sample*_cl, so view
+ * minLod and SPIR-V MinLod are emulated in the shader there (radv_nir_lower_descriptors.c). The 940
+ * honours both. On the 530 every textureclamp / texturegradclamp / texturegradoffsetclamp CTS case
+ * failed (268/274) without it. */
+static bool
+radv_xclipse_minlod_broken(const struct radv_physical_device *pdev)
+{
+   return pdev->info.xclipse_model == AC_XCLIPSE_920 || pdev->info.xclipse_model == AC_XCLIPSE_530;
+}
+
 static void
 radv_device_init_compiler_info(struct radv_device *device)
 {
@@ -1244,6 +1254,14 @@ radv_device_init_compiler_info(struct radv_device *device)
             .gfx11_isa = gfx11_isa,
             .hw_scratch_base = pdev->info.family == CHIP_TITAN,
             .gfx11_ngg = radv_use_gfx11_streamout(pdev),
+            .delay_alu = pdev->info.xclipse_model == AC_XCLIPSE_530 || pdev->info.xclipse_model == AC_XCLIPSE_540 ||
+                         pdev->info.xclipse_model == AC_XCLIPSE_550 || pdev->info.xclipse_model == AC_XCLIPSE_940 ||
+                         pdev->info.xclipse_model == AC_XCLIPSE_950 ||
+                         pdev->info.xclipse_model == AC_XCLIPSE_960,
+            .multi_sa_dlc = pdev->info.xclipse_model == AC_XCLIPSE_940 ||
+                            pdev->info.xclipse_model == AC_XCLIPSE_950 ||
+                            pdev->info.xclipse_model == AC_XCLIPSE_960,
+            .unroll_loops = pdev->info.xclipse_model == AC_XCLIPSE_530,
          },
       /* Misc values included as part of the cache key */
       .key =
@@ -1256,6 +1274,7 @@ radv_device_init_compiler_info(struct radv_device *device)
             .no_ngg_gs = pdev->drirc.performance.disable_ngg_gs,
             .load_grid_size_from_user_sgpr = pdev->load_grid_size_from_user_sgpr,
             .xclipse_taskmesh_emul = pdev->xclipse_taskmesh_emul,
+            .xclipse_filter3d = pdev->info.xclipse_model != AC_XCLIPSE_NONE && ac_xclipse_filter3d(),
             .emulate_ngg_gs_query_pipeline_stat = pdev->emulate_ngg_gs_query_pipeline_stat,
             .primitives_generated_query = primitives_generated_query,
             .mesh_shader_queries = mesh_shader_queries && pdev->emulate_mesh_shader_queries,
@@ -1285,11 +1304,27 @@ radv_device_init_compiler_info(struct radv_device *device)
             .no_implicit_varying_subgroup_size = pdev->drirc.debug.no_implicit_varying_subgroup_size,
             .force_nan_preserve_min_max = pdev->drirc.debug.force_nan_preserve_min_max,
             .force_exact_glsl_fma = pdev->drirc.debug.force_exact_glsl_fma,
-            .enable_custom_border_on_compute_queue = pdev->drirc.features.enable_custom_border_on_compute_queue,
+            /* Xclipse 920: keep custom border colours on the compute queue. The vendor driver
+             * samples them there too (it rewrites TA_CS_BC_BASE_ADDR in every compute IB, as
+             * the RADV compute preamble does per submission), and the transparent-black
+             * fallback failed 14 sampler CTS cases the vendor passes. */
+            .enable_custom_border_on_compute_queue =
+               pdev->drirc.features.enable_custom_border_on_compute_queue ||
+               pdev->info.xclipse_model == AC_XCLIPSE_920,
             .gfx10_descriptor_alias_robust =
                pdev->drirc.debug.gfx10_descriptor_alias_robust && pdev->info.gfx_level == GFX10,
             .nir_debug_info = RADV_DEBUG(instance, NIR_DEBUG_INFO),
             .use_elf = !!(instance->experimental_flags & RADV_EXPERIMENTAL_ELF) && AMD_LLVM_AVAILABLE,
+            /* Xclipse 920 and 940: every f64 VALU instruction hangs the wave (probe/gfx/f64ops: add,
+             * mul, fma, compares, conversions, floor, ... in wave32 and wave64); f64 is done in
+             * integer code instead (see radv_physical_device::xclipse_soft_fp64). */
+            .soft_fp64 = pdev->xclipse_soft_fp64,
+            .xclipse_minlod_emul = radv_xclipse_minlod_broken(pdev) && device->vk.enabled_features.minLod &&
+                                   !(ac_xclipse_kill() & AC_XCLIPSE_KILL_MINLOD),
+            .xclipse_lower_min_lod = radv_xclipse_minlod_broken(pdev) && !(ac_xclipse_kill() & AC_XCLIPSE_KILL_MINLOD),
+            .xclipse_minmax_emul = pdev->info.xclipse_model == AC_XCLIPSE_920 && !(ac_xclipse_kill() & AC_XCLIPSE_KILL_MINMAX) &&
+                                   (device->vk.enabled_features.samplerFilterMinmax ||
+                                    device->vk.enabled_extensions.EXT_sampler_filter_minmax),
             .force_aniso = device->force_aniso,
             /* Use CHIP_UNKNOWN for increased compatiblity between caches. */
             .family = pdev->use_llvm ? pdev->info.family : CHIP_UNKNOWN,
@@ -1358,7 +1393,27 @@ radv_device_init_compiler_info(struct radv_device *device)
 
    radv_get_nir_options(&info);
 
+   if (info.key.soft_fp64) {
+      info.softfp64 = calloc(1, sizeof(*info.softfp64));
+      if (info.softfp64)
+         simple_mtx_init(&info.softfp64->lock, mtx_plain);
+      else
+         info.key.soft_fp64 = false;
+   }
+
    device->compiler_info = info;
+}
+
+static void
+radv_device_finish_softfp64(struct radv_device *device)
+{
+   struct radv_softfp64 *s = device->compiler_info.softfp64;
+   if (!s)
+      return;
+   ralloc_free(s->nir);
+   simple_mtx_destroy(&s->lock);
+   free(s);
+   device->compiler_info.softfp64 = NULL;
 }
 
 static VkResult
@@ -1421,6 +1476,9 @@ radv_destroy_device(struct radv_device *device, const VkAllocationCallbacks *pAl
    if (device->ps_epilogs.ops)
       radv_shader_part_cache_finish(device, &device->ps_epilogs);
    radv_device_finish_border_color(device);
+   if (device->shader_query_bo)
+      radv_bo_destroy(device, NULL, device->shader_query_bo);
+   radv_device_finish_softfp64(device);
    radv_device_finish_vrs_image(device);
 
    for (unsigned i = 0; i < device->queue_count; i++)
@@ -1716,6 +1774,20 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
 
    radv_device_init_msaa(device);
 
+   /* Xclipse has no usable GDS: the NGG shader query counters go to one
+    * device-global buffer instead. Like GDS it is never reset; queries store
+    * begin/end snapshots, so primaries and secondaries share it. 32-bit VA:
+    * the shader rebuilds the address from address32_hi.
+    */
+   if (pdev->shader_query_mem && pdev->info.gfx_level < GFX11 &&
+       (device->vk.enabled_features.pipelineStatisticsQuery || device->vk.enabled_features.primitivesGeneratedQuery)) {
+      result = radv_bo_create(device, NULL, RADV_SHADER_QUERY_BUF_SIZE, 256, RADEON_DOMAIN_GTT,
+                              RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_32BIT, RADV_BO_PRIORITY_QUERY_POOL,
+                              0, true, &device->shader_query_bo);
+      if (result != VK_SUCCESS)
+         goto fail;
+   }
+
    /* If the border color extension is enabled, let's create the buffer we need. */
    if (device->vk.enabled_features.customBorderColors) {
       result = radv_device_init_border_color(device);
@@ -1734,14 +1806,11 @@ radv_CreateDevice(VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo *pCr
          goto fail;
    }
 
-   if (device->vk.enabled_features.graphicsPipelineLibrary || device->vk.enabled_features.shaderObject ||
-       device->vk.enabled_features.extendedDynamicState ||
-       device->vk.enabled_features.extendedDynamicState3ColorBlendEnable ||
-       device->vk.enabled_features.extendedDynamicState3ColorWriteMask ||
-       device->vk.enabled_features.extendedDynamicState3AlphaToCoverageEnable ||
-       device->vk.enabled_features.extendedDynamicState3ColorBlendEquation ||
-       device->vk.enabled_features.extendedDynamicState3RasterizationSamples)
-      radv_shader_part_cache_init(&device->ps_epilogs, &ps_epilog_ops);
+   /* Always: a pipeline without a render pass, or with the depth/stencil test enable left dynamic
+    * (core in Vulkan 1.3, no feature bit needed), asks for a PS epilog, and a draw with it looked
+    * up a cache that was never set up (NULL ops, BOTW recompiled).
+    */
+   radv_shader_part_cache_init(&device->ps_epilogs, &ps_epilog_ops);
 
    if (pdev->info.has_zero_index_buffer_bug || device->compiler_info.key.mitigate_smem_oob) {
       result = radv_bo_create(
@@ -2008,6 +2077,14 @@ radv_device_set_pstate(struct radv_device *device, bool enable, uint64_t timeout
    const struct radv_instance *instance = radv_physical_device_instance(pdev);
    struct radeon_winsys *ws = device->ws;
    enum radeon_ctx_pstate pstate = enable ? instance->profile_pstate : RADEON_CTX_PSTATE_NONE;
+
+   /* The Xclipse kernels reject the stable-pstate request, which made every
+    * vkAcquireProfilingLockKHR fail. It only pins clocks for repeatable
+    * counter values; the counters themselves do not need it. Never ask for a
+    * clock change on Xclipse.
+    */
+   if (pdev->info.xclipse_model != AC_XCLIPSE_NONE)
+      return VK_SUCCESS;
 
    /* pstate is per-device; setting it for one ctx is sufficient. We pick the first initialized one
     * below. */

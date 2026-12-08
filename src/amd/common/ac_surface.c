@@ -4290,9 +4290,9 @@ int ac_compute_surface(struct ac_addrlib *addrlib, const struct radeon_info *inf
       surf->alignment_log2 = MAX2(surf->alignment_log2, surf->fmask_alignment_log2);
    }
 
-   /* Xclipse 920: MSAA the GFX11 way, no CMASK fast clears (the FMASK-free fetch path cannot decode
-    * cmask-tagged blocks). */
-   if (info->gfx11_shader_core && config->info.samples >= 2)
+   /* Xclipse without FMASK (ac_xclipse_fmask): MSAA the GFX11 way, no CMASK (the FMASK-free fetch
+    * path cannot decode cmask-tagged blocks). */
+   if (info->gfx11_shader_core && config->info.samples >= 2 && !ac_xclipse_fmask(info))
       surf->cmask_size = 0;
 
    /* Single-sample CMASK is in a separate buffer. */
@@ -5063,16 +5063,9 @@ gfx10_surface_compute_nbc_view(struct ac_addrlib *addrlib, const struct radeon_i
    input.size = sizeof(ADDR2_COMPUTE_NONBLOCKCOMPRESSEDVIEW_INPUT);
    input.swizzleMode = surf->u.gfx9.swizzle_mode;
    input.resourceType = (AddrResourceType)surf->u.gfx9.resource_type;
-   switch (surf->bpe) {
-   case 8:
-      input.format = ADDR_FMT_BC1;
-      break;
-   case 16:
-      input.format = ADDR_FMT_BC3;
-      break;
-   default:
-      assert(0);
-   }
+   /* The format the surface was laid out with: BC1/BC3 stand for any 4x4 block, but ASTC blocks
+    * other than 4x4 (native ASTC on Xclipse) have other mip sizes and offsets. */
+   input.format = bpe_to_format(surf);
    input.width = surf_info->width;
    input.height = surf_info->height;
    input.numSlices = surf_info->array_size;
@@ -5132,6 +5125,14 @@ gfx10_surface_copy_mem_surface(struct ac_addrlib *addrlib, const struct radeon_i
       texel_scale = 3;
    }
 
+   /* 422 (2x1 blocks) has no addrlib format: copy its 32-bit elements, whose count the
+    * surface was laid out with (see the blk_w pitch adjustment in gfx9_compute_miptree). */
+   uint32_t width_div = 1;
+   if (format == ADDR_FMT_INVALID && surf->blk_w == 2 && surf->blk_h == 1 && surf->bpe == 4) {
+      format = ADDR_FMT_32;
+      width_div = 2;
+   }
+
    /* Adjust surface info for a stencil-only copy. */
    if (surf_copy_region->is_stencil_only) {
       format = ADDR_FMT_8;
@@ -5148,7 +5149,7 @@ gfx10_surface_copy_mem_surface(struct ac_addrlib *addrlib, const struct radeon_i
    input.flags.depth = (surf->flags & RADEON_SURF_ZBUFFER) != 0;
    input.resourceType = (AddrResourceType)surf->u.gfx9.resource_type;
    input.bpp = bpe * 8;
-   input.unAlignedDims.width = surf_info->width * texel_scale;
+   input.unAlignedDims.width = DIV_ROUND_UP(surf_info->width, width_div) * texel_scale;
    input.unAlignedDims.height = surf_info->height;
    input.unAlignedDims.depth = surf->u.gfx9.resource_type == RADEON_RESOURCE_3D ?
                                surf_info->depth :

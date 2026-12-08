@@ -84,10 +84,11 @@ radv_set_mutable_tex_desc_fields(struct radv_device *device, struct radv_image *
 
    ac_set_mutable_tex_desc_fields(&pdev->info, &ac_state, state);
 
-   /* Xclipse 920 (GFX10_4): final override of the MSAA colour T# meta words (the mutable pass above
-    * re-ORs gfx10 CMASK/ITERATE bits). Vendor words: 6 = 0x402, 7 = 0. */
+   /* Xclipse MSAA with FMASK: the shader decodes FMASK through its own descriptor (formats 96/97)
+    * and passes the fragment index, so the colour T# carries no FMASK enable. The July override
+    * (word6 0x402, word7 0) made the TA apply FMASK a second time: resolves read 1 sample in 4. */
    if (pdev->info.gfx11_shader_core && image->vk.samples > 1 && radv_image_has_fmask(image)) {
-      state[6] = 0x402;
+      state[6] = 0;
       state[7] = 0;
    }
 }
@@ -123,10 +124,33 @@ radv_make_texture_descriptor(struct radv_device *device, struct radv_image *imag
 
    desc = util_format_description(format);
 
+   /* Xclipse 422: the hardware format of the R/B-swapped layout, with R and B swapped back. */
+   if (pdev->info.gfx11_shader_core && radv_xclipse_422_format(vk_format) != PIPE_FORMAT_NONE) {
+      format = radv_xclipse_422_format(vk_format);
+      desc = util_format_description(format);
+      unsigned char swapped[4];
+      for (unsigned i = 0; i < 4; i++)
+         swapped[i] = desc->swizzle[i] == PIPE_SWIZZLE_X   ? PIPE_SWIZZLE_Z
+                      : desc->swizzle[i] == PIPE_SWIZZLE_Z ? PIPE_SWIZZLE_X
+                                                           : desc->swizzle[i];
+      if (mapping)
+         vk_format_compose_swizzles(mapping, swapped, swizzle);
+      else
+         for (unsigned i = 0; i < 4; i++)
+            swizzle[i] = swapped[i];
+   } else
    radv_compose_swizzle(desc, mapping, swizzle);
 
+   /* Xclipse exposes sampler2DViewOf3D. The sampler reads slice 0 of a 3D descriptor whatever its
+    * base slice, so a sampled 2D view is a 2D array descriptor at the slice instead; the image is laid
+    * out thin for it (RADEON_SURF_VIEW_3D_AS_2D_ARRAY, radv_image.c), where slices are array layers. */
+   const bool xclipse_sampled_2d_of_3d = create_2d_view_of_3d && !is_storage_image && pdev->info.gfx11_shader_core &&
+                                         (image->planes[0].surface.flags & RADEON_SURF_VIEW_3D_AS_2D_ARRAY);
+
    /* GFX6-8 supports 2D views of 3D images with 2D array. */
-   if (pdev->info.gfx_level >= GFX9 && create_2d_view_of_3d) {
+   if (xclipse_sampled_2d_of_3d) {
+      type = V_008F1C_SQ_RSRC_IMG_2D_ARRAY;
+   } else if (pdev->info.gfx_level >= GFX9 && create_2d_view_of_3d) {
       assert(image->vk.image_type == VK_IMAGE_TYPE_3D);
       type = V_008F1C_SQ_RSRC_IMG_3D;
    } else {
@@ -144,7 +168,9 @@ radv_make_texture_descriptor(struct radv_device *device, struct radv_image *imag
       depth = image->vk.array_layers / 6;
 
    /* 3D UAV slicing and 2D views of 3D images are GFX10+ only. */
-   if (pdev->info.gfx_level >= GFX10 && create_2d_view_of_3d) {
+   if (xclipse_sampled_2d_of_3d) {
+      /* The 2D array type takes the layer range from first_layer/last_layer. */
+   } else if (pdev->info.gfx_level >= GFX10 && create_2d_view_of_3d) {
       assert(type == V_008F1C_SQ_RSRC_IMG_3D);
 
       depth = !is_storage_image ? depth : u_minify(depth, first_level);
@@ -197,10 +223,9 @@ radv_make_texture_descriptor(struct radv_device *device, struct radv_image *imag
 
    ac_build_texture_descriptor(&pdev->info, &tex_state, &state[0]);
 
-   /* Xclipse 920 (GFX10_4): match the vendor's MSAA colour T#: word6 = 0x402 (ITERATE_256 | the
-    * GFX10_4 FMASK-compression enable), word7 = 0 (no metadata address; the TA finds FMASK itself). */
+   /* Xclipse MSAA with FMASK: no FMASK enable or metadata in the colour T# (see above). */
    if (pdev->info.gfx11_shader_core && image->vk.samples > 1 && radv_image_has_fmask(image)) {
-      state[6] = 0x402;
+      state[6] = 0;
       state[7] = 0;
    }
 
@@ -221,6 +246,7 @@ radv_make_texture_descriptor(struct radv_device *device, struct radv_image *imag
             .num_samples = image->vk.samples,
             .num_storage_samples = image->vk.samples,
             .tc_compat_cmask = radv_image_is_tc_compat_cmask(image),
+            .xclipse_format = pdev->info.gfx11_shader_core,
          };
 
          ac_build_fmask_descriptor(pdev->info.gfx_level, &ac_state, &fmask_state[0]);
@@ -587,6 +613,18 @@ radv_image_view_init(struct radv_image_view *iview, struct radv_device *device,
 
    /* A BC6H view in the other BC6H format than the image's samples the hidden image decoded as that
     * format (radv_image::xclipse_bc6h_alt). */
+   /* An application view of a linear 96-bit image samples its 4-channel copy (radv_image::xclipse_fmt96).
+    * Driver-internal views (copies, clears) keep the image itself. */
+   if (image->xclipse_fmt96 && !(pCreateInfo->flags & VK_IMAGE_VIEW_CREATE_DRIVER_INTERNAL_BIT_MESA) &&
+       radv_xclipse_fmt96_format(iview->vk.format) != VK_FORMAT_UNDEFINED) {
+      const VkFormat format = radv_xclipse_fmt96_format(iview->vk.format);
+      image = image->xclipse_fmt96;
+      iview->image = image;
+      iview->plane_id = 0;
+      iview->vk.view_format = format;
+      iview->vk.format = format;
+      plane_count = 1;
+   } else
    if (image->xclipse_bc6h_alt && iview->vk.format == image->xclipse_bc6h_alt_format) {
       image = image->xclipse_bc6h_alt;
       iview->image = image;
@@ -804,6 +842,25 @@ radv_CreateImageView(VkDevice _device, const VkImageViewCreateInfo *pCreateInfo,
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    radv_image_view_init(view, device, pCreateInfo, &(struct radv_image_view_extra_create_info){.from_client = true});
+
+   const struct radv_image *app_image = radv_image_from_handle(pCreateInfo->image);
+   if (app_image && radv_bc_emulation_format(app_image->vk.format) != VK_FORMAT_UNDEFINED) {
+      const VkImageViewUsageCreateInfo *vu = vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_USAGE_CREATE_INFO);
+      const VkImageViewMinLodCreateInfoEXT *ml = vk_find_struct_const(pCreateInfo->pNext, IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT);
+      const uint32_t usage = vu ? vu->usage : (uint32_t)app_image->vk.usage;
+      radv_xclipse_bc_census(0x2000000000000000ull ^ ((uint64_t)app_image->vk.format << 40) ^
+                                ((uint64_t)pCreateInfo->format << 24) ^ ((uint64_t)pCreateInfo->viewType << 20) ^
+                                ((uint64_t)view->plane_id << 18) ^ ((uint64_t)(ml && ml->minLod > 0.0f) << 17) ^
+                                ((uint64_t)(pCreateInfo->subresourceRange.baseMipLevel > 0) << 16) ^ usage,
+                             "[BCC] view img %u view %u -> plane %u fmt %u type %u usage 0x%x mips %u+%u layers %u+%u "
+                             "minlod %.2f swz %u%u%u%u",
+                             app_image->vk.format, pCreateInfo->format, view->plane_id, view->vk.format,
+                             pCreateInfo->viewType, usage, pCreateInfo->subresourceRange.baseMipLevel,
+                             pCreateInfo->subresourceRange.levelCount, pCreateInfo->subresourceRange.baseArrayLayer,
+                             pCreateInfo->subresourceRange.layerCount, ml ? ml->minLod : 0.0f,
+                             pCreateInfo->components.r, pCreateInfo->components.g, pCreateInfo->components.b,
+                             pCreateInfo->components.a);
+   }
 
    *pView = radv_image_view_to_handle(view);
 

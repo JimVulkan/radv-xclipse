@@ -41,9 +41,15 @@
 #include "util/compress.h"
 #include "util/perf/cpu_trace.h"
 #include "macros.h"
+#include "detect_os.h"
 
 /* 3 is the recomended level, with 22 as the absolute maximum */
+/* Android: level 1, shader cache entries are written while games run on phone CPUs. */
+#if DETECT_OS_ANDROID
+#define ZSTD_COMPRESSION_LEVEL 1
+#else
 #define ZSTD_COMPRESSION_LEVEL 3
+#endif
 
 size_t
 util_compress_max_compressed_len(size_t in_data_size)

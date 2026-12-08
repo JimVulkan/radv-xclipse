@@ -784,6 +784,14 @@ typedef struct nir_shader_compiler_options {
    unsigned max_unroll_iterations_aggressive;
    unsigned max_unroll_iterations_fp64;
 
+   /**
+    * Loops with an exact trip count too large to unroll fully are unrolled by
+    * a factor k (2, 4 or 8, dividing the trip count) when k times the loop's
+    * instruction cost stays within this limit, keeping one exit test per k
+    * iterations. 0 disables it.
+    */
+   unsigned loop_unroll_factor_max_cost;
+
    /** Register pressure a loop can be under before nir_opt_gcm stops moving
     * instructions out of it for free.
     *
