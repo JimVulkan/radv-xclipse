@@ -528,6 +528,9 @@ struct radv_cmd_buffer {
    uint64_t descriptor_heaps[RADV_MAX_HEAPS];
 
    struct radv_cmd_buffer_upload upload;
+   /* CPU cache keys; immutable IB2 bodies are in the upload arena. */
+   struct radv_x940_tile_program *x940_tiles;
+   bool x940_uses_tile_ib;
 
    struct radv_cmd_buffer_queue_state queue_state;
 

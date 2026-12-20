@@ -10,6 +10,7 @@
 #include "radv_meta_nir.h"
 #include "nir/nir_format_convert.h"
 #include "ac_descriptors.h"
+#include "ac_xclipse_task.h"
 #include "ac_nir_surface.h"
 #include "ac_surface.h"
 #include "nir_builder.h"
@@ -1734,6 +1735,52 @@ radv_meta_nir_build_copy_memory_to_image_indirect_fs(VkImageAspectFlags aspect_m
    return b.shader;
 }
 
+/* GPU equivalent of radv_xclipse_task_tile. The grid is only input data:
+ * it cannot select a packet, pointer or store address. Inactive tiles get a
+ * literal zero flag, not a workgroup count interpreted by COND_EXEC. */
+static void
+x940_store_task_tile(nir_builder *b, nir_def *dst, nir_def *id, nir_def *grid)
+{
+   nir_def *x = nir_channel(b, grid, 0);
+   nir_def *y = nir_channel(b, grid, 1);
+   nir_def *z = nir_channel(b, grid, 2);
+   nir_def *plane = nir_imul(b, x, y);
+   nir_def *total = nir_imul(b, plane, z);
+   nir_def *safe_y = nir_umax(b, y, nir_imm_int(b, 1));
+   nir_def *cap = nir_imm_int(b, AC_X940_TASK_CAPACITY);
+   nir_def *one = nir_imm_int(b, 1);
+   nir_def *zero = nir_imm_int(b, 0);
+   nir_def *along_z = nir_uge(b, cap, plane);
+   nir_def *along_x = nir_ult(b, cap, x);
+   nir_def *unit = nir_bcsel(b, along_z, plane, nir_bcsel(b, along_x, one, x));
+   nir_def *extent = nir_bcsel(b, along_z, z, nir_bcsel(b, along_x, x, y));
+   nir_def *span = nir_udiv(b, cap, nir_umax(b, one, unit));
+   nir_def *tiles = nir_umax(b, one, nir_udiv_round_up(b, extent, span));
+   nir_def *outer = nir_udiv(b, id, tiles);
+   nir_def *begin = nir_imul(b, nir_umod(b, id, tiles), span);
+   nir_def *end = nir_umin(b, extent, nir_iadd(b, begin, span));
+   nir_def *first = nir_imul(b, unit, nir_iadd(b, nir_imul(b, outer, extent), begin));
+   nir_def *rows = nir_bcsel(b, along_z, one, nir_bcsel(b, along_x, nir_imul(b, y, z), z));
+   nir_def *active = nir_iand(b, nir_ine_imm(b, total, 0), nir_ult(b, outer, rows));
+   nir_def *addr = nir_iadd(b, dst, nir_u2u64(b, nir_imul_imm(b, id, AC_X940_TILE_BYTES)));
+   nir_build_store_global(b, nir_b2i32(b, active), nir_iadd_imm(b, addr, AC_X940_TILE_ACTIVE), .align_mul = 4);
+   nir_push_if(b, active);
+   {
+      nir_def *sx = nir_bcsel(b, along_x, begin, zero);
+      nir_def *sy = nir_bcsel(b, along_z, zero, nir_bcsel(b, along_x, nir_umod(b, outer, safe_y), begin));
+      nir_def *sz = nir_bcsel(b, along_z, begin, nir_bcsel(b, along_x, nir_udiv(b, outer, safe_y), outer));
+      nir_def *ex = nir_bcsel(b, along_x, end, x);
+      nir_def *ey = nir_bcsel(b, along_z, y, nir_bcsel(b, along_x, nir_iadd(b, sy, one), end));
+      nir_def *ez = nir_bcsel(b, along_z, end, nir_iadd(b, sz, one));
+      nir_def *bias = nir_iand(b, nir_ineg(b, first), cap);
+      nir_def *count = nir_imul(b, unit, nir_isub(b, end, begin));
+      nir_build_store_global(b, nir_vec4(b, sx, sy, sz, bias), addr, .align_mul = 4);
+      nir_build_store_global(b, nir_vec4(b, ex, ey, ez, count), nir_iadd_imm(b, addr, 16), .align_mul = 4);
+      nir_build_store_global(b, grid, nir_iadd_imm(b, addr, 32), .align_mul = 4);
+   }
+   nir_pop_if(b, NULL);
+}
+
 /* Xclipse task/mesh emulation: turn VkDrawMeshTasksIndirectCommandEXT entries into 16-byte
  * records, either DRAW_INDIRECT commands for a mesh-only draw (one vertex per workgroup, the grid
  * packed into firstVertex/firstInstance) or dispatch sizes for the task shader. Entries past the
@@ -1753,22 +1800,28 @@ radv_meta_nir_build_xclipse_mesh_tasks_cs(void)
    nir_def *max_count = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 28, .range = 4);
    nir_def *task = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 32, .range = 4);
 
+   nir_def *draw_base = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, 0), .base = 36, .range = 4);
    nir_def *count_mem;
    nir_push_if(&b, nir_ine_imm(&b, count_addr, 0));
    {
-      count_mem = nir_umin(&b, nir_build_load_global(&b, 1, 32, count_addr, .align_mul = 4), max_count);
+      nir_def *total = nir_build_load_global(&b, 1, 32, count_addr, .align_mul = 4);
+      count_mem = nir_umin(&b, nir_usub_sat(&b, total, draw_base), max_count);
    }
    nir_pop_if(&b, NULL);
    nir_def *count = nir_if_phi(&b, count_mem, max_count);
 
+   /* Define the fallback before the branch so it dominates the else edge. */
+   nir_def *zero_grid = nir_imm_zero(&b, 3, 32);
+   nir_def *tiled = nir_ieq_imm(&b, task, 2);
+   nir_def *command = nir_bcsel(&b, tiled, nir_imm_int(&b, 0), id);
    nir_def *grid_mem;
-   nir_push_if(&b, nir_ult(&b, id, count));
+   nir_push_if(&b, nir_ult(&b, command, count));
    {
-      grid_mem = nir_build_load_global(&b, 3, 32, nir_iadd(&b, src_addr, nir_u2u64(&b, nir_imul(&b, id, stride))),
+      grid_mem = nir_build_load_global(&b, 3, 32, nir_iadd(&b, src_addr, nir_umul_2x32_64(&b, command, stride)),
                                        .align_mul = 4);
    }
    nir_pop_if(&b, NULL);
-   nir_def *grid = nir_if_phi(&b, grid_mem, nir_imm_zero(&b, 3, 32));
+   nir_def *grid = nir_if_phi(&b, grid_mem, zero_grid);
 
    nir_def *x = nir_channel(&b, grid, 0);
    nir_def *y = nir_channel(&b, grid, 1);
@@ -1777,8 +1830,16 @@ radv_meta_nir_build_xclipse_mesh_tasks_cs(void)
                             nir_ior(&b, x, nir_ishl_imm(&b, y, 16)), z);
    nir_def *dispatch = nir_vec4(&b, x, y, z, nir_imm_int(&b, 0));
 
-   nir_build_store_global(&b, nir_bcsel(&b, nir_ine_imm(&b, task, 0), dispatch, draw),
-                          nir_iadd(&b, dst_addr, nir_u2u64(&b, nir_imul_imm(&b, id, 16))), .align_mul = 4);
+   nir_push_if(&b, tiled);
+   {
+      x940_store_task_tile(&b, dst_addr, id, grid);
+   }
+   nir_push_else(&b, NULL);
+   {
+      nir_build_store_global(&b, nir_bcsel(&b, nir_ine_imm(&b, task, 0), dispatch, draw),
+                             nir_iadd(&b, dst_addr, nir_u2u64(&b, nir_imul_imm(&b, id, 16))), .align_mul = 4);
+   }
+   nir_pop_if(&b, NULL);
 
    return b.shader;
 }

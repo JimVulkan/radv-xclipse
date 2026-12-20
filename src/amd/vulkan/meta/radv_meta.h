@@ -465,7 +465,8 @@ radv_get_image_stride_for_96bit(const struct radv_device *device, const struct r
 void radv_xclipse_fmt96_refresh(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image);
 
 void radv_xclipse_convert_mesh_tasks(struct radv_cmd_buffer *cmd_buffer, uint64_t src_va, uint32_t stride,
-                                     uint64_t count_va, uint32_t max_count, bool task, uint64_t dst_va);
+                                     uint64_t count_va, uint32_t max_count, bool task, uint64_t dst_va,
+                                     uint32_t draw_base, uint32_t tile_count);
 
 void radv_compute_copy_memory_indirect(struct radv_cmd_buffer *cmd_buffer,
                                        const VkCopyMemoryIndirectInfoKHR *pCopyMemoryIndirectInfo);

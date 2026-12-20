@@ -263,7 +263,7 @@ ac_nir_lower_ngg_mesh(nir_shader *shader, const ac_nir_lower_ngg_options *option
 
 bool
 ac_nir_lower_task_outputs_to_mem(nir_shader *shader,
-                                 bool has_query, bool draw_indirect);
+                                 bool has_query, bool draw_indirect, bool record_flag);
 
 bool
 ac_nir_lower_mesh_inputs_to_mem(nir_shader *shader, bool has_task_shader);

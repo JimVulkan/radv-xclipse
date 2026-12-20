@@ -545,7 +545,8 @@ radv_compute_copy_memory_to_image_indirect(struct radv_cmd_buffer *cmd_buffer,
 /* Xclipse task/mesh emulation, see radv_meta_nir_build_xclipse_mesh_tasks_cs. */
 void
 radv_xclipse_convert_mesh_tasks(struct radv_cmd_buffer *cmd_buffer, uint64_t src_va, uint32_t stride,
-                                uint64_t count_va, uint32_t max_count, bool task, uint64_t dst_va)
+                                uint64_t count_va, uint32_t max_count, bool task, uint64_t dst_va,
+                                uint32_t draw_base, uint32_t tile_count)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    enum radv_meta_object_key_type key = RADV_META_OBJECT_KEY_XCLIPSE_MESH_TASKS_CS;
@@ -555,7 +556,7 @@ radv_xclipse_convert_mesh_tasks(struct radv_cmd_buffer *cmd_buffer, uint64_t src
 
    const VkPushConstantRange pc_range = {
       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-      .size = 36,
+      .size = 40,
    };
 
    result = vk_meta_get_pipeline_layout(&device->vk, &device->meta_state.device, NULL, &pc_range, &key, sizeof(key),
@@ -595,13 +596,18 @@ radv_xclipse_convert_mesh_tasks(struct radv_cmd_buffer *cmd_buffer, uint64_t src
 
    radv_meta_bind_compute_pipeline(cmd_buffer, pipeline);
 
-   const uint32_t constants[9] = {
-      src_va, src_va >> 32, dst_va, dst_va >> 32, count_va, count_va >> 32, stride, max_count, task,
+   const uint32_t constants[10] = {
+      src_va, src_va >> 32, dst_va, dst_va >> 32, count_va, count_va >> 32, stride, max_count, tile_count ? 2 : task, draw_base,
    };
 
    radv_meta_push_constants(cmd_buffer, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(constants), constants);
 
-   radv_unaligned_dispatch(cmd_buffer, max_count, 1, 1);
+   /* INDIRECT_COMMAND_READ normally targets the CP. Here a shader reads the
+    * arguments and optional count, so invalidate its scalar and vector caches
+    * before conversion, not just when publishing the result to the CP.
+    */
+   cmd_buffer->state.flush_bits |= AC_BARRIER_INV_SMEM | AC_BARRIER_INV_VMEM;
+   radv_unaligned_dispatch(cmd_buffer, tile_count ? tile_count : max_count, 1, 1);
 
    radv_meta_end(cmd_buffer);
 
