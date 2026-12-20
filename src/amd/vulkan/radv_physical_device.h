@@ -137,6 +137,9 @@ struct radv_physical_device {
    /* Xclipse: task/mesh draws go through compute dispatches and DRAW_INDIRECT (no firmware
     * task/mesh packets, no gang submit). */
    bool xclipse_taskmesh_emul;
+   /* Xclipse 940: draw the records of a direct task-fed draw one at a time with a VGT_FLUSH between
+    * them (radv_x940_emit_mesh_records). RADV_X940_MESH_VGT_FLUSH=0 restores the single multi-draw. */
+   bool x940_mesh_vgt_flush;
    /* fp64 is lowered to integer code (radv_lower_soft_fp64): f64 VALU instructions hang the GPU. */
    bool xclipse_soft_fp64;
 

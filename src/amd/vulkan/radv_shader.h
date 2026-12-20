@@ -631,7 +631,10 @@ struct radv_compiler_info {
       /* Xclipse: filter single-level 3D textures of nearest-only formats in the shader
        * (radv_nir_lower_xclipse_filter.c, debug.radv_xclipse_filter3d). */
       uint32_t xclipse_filter3d : 1;
-      uint32_t padding : 19;
+      /* Xclipse 940 task-fed draws: record dword 1 (instance count) is 1 only for records with mesh
+       * groups (radv_x940_emit_mesh_records). */
+      uint32_t xclipse_record_flag : 1;
+      uint32_t padding : 18;
 
       int32_t force_aniso;
 

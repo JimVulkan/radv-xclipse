@@ -1274,6 +1274,7 @@ radv_device_init_compiler_info(struct radv_device *device)
             .no_ngg_gs = pdev->drirc.performance.disable_ngg_gs,
             .load_grid_size_from_user_sgpr = pdev->load_grid_size_from_user_sgpr,
             .xclipse_taskmesh_emul = pdev->xclipse_taskmesh_emul,
+            .xclipse_record_flag = pdev->x940_mesh_vgt_flush,
             .xclipse_filter3d = pdev->info.xclipse_model != AC_XCLIPSE_NONE && ac_xclipse_filter3d(),
             .emulate_ngg_gs_query_pipeline_stat = pdev->emulate_ngg_gs_query_pipeline_stat,
             .primitives_generated_query = primitives_generated_query,

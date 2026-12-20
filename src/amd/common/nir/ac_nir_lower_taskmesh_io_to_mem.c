@@ -5,6 +5,7 @@
  */
 
 #include "ac_gpu_info.h"
+#include "ac_xclipse_task.h"
 #include "ac_nir.h"
 #include "nir_builder.h"
 
@@ -24,6 +25,9 @@ typedef struct {
     * The task shader runs as a plain compute dispatch and writes one DRAW_INDIRECT command per
     * workgroup into the draw ring, which a DRAW_INDIRECT_MULTI then consumes. */
    bool draw_indirect;
+   /* Split draws only: instanceCount is 1 for a record with mesh groups and 0 for an empty one, so
+    * the CP can use dword 1 as a 0/1 draw count when it draws the records one at a time. */
+   bool record_flag;
 } lower_tsms_io_state;
 
 static nir_def *
@@ -229,7 +233,14 @@ lower_task_launch_mesh_workgroups(nir_builder *b,
           * workgroup, the grid packed into the two words the CP copies to user data. */
          nir_def *n = nir_imul(b, nir_imul(b, x, y), z);
          nir_def *xy = nir_ior(b, x, nir_ishl_imm(b, y, 16));
-         task_write_draw_ring(b, nir_vec4(b, n, nir_imm_int(b, 1), xy, z), 0, s);
+         nir_def *inst = nir_imm_int(b, 1);
+         if (s->record_flag) {
+            /* One pipeline can serve both split and unsplit commands. */
+            nir_def *arg = nir_load_task_ring_entry_amd(b);
+            nir_def *split = nir_iand_imm(b, arg, AC_XCLIPSE_TASK_SPLIT);
+            inst = nir_b2i32(b, nir_ior(b, nir_ieq_imm(b, split, 0), nir_ine_imm(b, n, 0)));
+         }
+         task_write_draw_ring(b, nir_vec4(b, n, inst, xy, z), 0, s);
 
          /* The first workgroup stores the draw count in the last ring entry. */
          nir_if *if_first = nir_push_if(b, nir_ieq_imm(b, task_workgroup_index(b, s), 0));
@@ -342,7 +353,7 @@ lower_task_intrinsics(nir_builder *b,
 
 bool
 ac_nir_lower_task_outputs_to_mem(nir_shader *shader,
-                                 bool has_query, bool draw_indirect)
+                                 bool has_query, bool draw_indirect, bool record_flag)
 {
    bool progress = false;
 
@@ -357,6 +368,7 @@ ac_nir_lower_task_outputs_to_mem(nir_shader *shader,
    lower_tsms_io_state state = {
       .has_query = has_query,
       .draw_indirect = draw_indirect,
+      .record_flag = draw_indirect && record_flag,
    };
 
    progress |= nir_shader_lower_instructions(shader,

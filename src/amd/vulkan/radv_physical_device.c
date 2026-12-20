@@ -3276,6 +3276,9 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
    /* PKT3_LOAD_SH_REG_INDEX is supported on GFX8+, but it hangs with compute queues until GFX10.3. */
    pdev->load_grid_size_from_user_sgpr = pdev->info.gfx_level >= GFX10_3;
    pdev->xclipse_taskmesh_emul = pdev->info.xclipse_model != AC_XCLIPSE_NONE;
+   pdev->x940_mesh_vgt_flush = pdev->xclipse_taskmesh_emul && pdev->info.xclipse_model == AC_XCLIPSE_940 &&
+                               pdev->info.gfx_level == GFX10_3 &&
+                               debug_get_bool_option("RADV_X940_MESH_VGT_FLUSH", true);
 
    /* The first f64 VALU instruction hangs the GPU on the Xclipse 920 and on the 940 (f64ops op 0,
     * v_cvt_f64_f32, one lane); the vendor hides shaderFloat64 on both. Lower fp64 to integer code on
