@@ -166,17 +166,23 @@ xclipse_memguard_reject(struct radv_amdgpu_winsys *ws, uint64_t size)
 #define RADV_XCLIPSE_VA_MTYPE_DEFAULT (1u << 31)
 
 /* MTYPE for every VA map: 0..5 forces one, -1 = upstream. Default 0 (PAL) on 0x73a0 only.
- * Env first, then Android property. */
+ * Env first, then Android property. *from_default (optional) tells the chip default apart from an
+ * override, so the default's GL2_BYPASS exception never reaches an explicit RADV_XCLIPSE_MTYPE. */
 static int
-radv_xclipse_mtype(struct radv_amdgpu_winsys *ws)
+radv_xclipse_mtype(struct radv_amdgpu_winsys *ws, bool *from_default)
 {
    static int mt = -2; /* not sampled yet */
-   if (mt != -2)
+   static bool is_default;
+   if (mt != -2) {
+      if (from_default)
+         *from_default = is_default;
       return mt;
+   }
 
    const char *e = getenv("RADV_XCLIPSE_MTYPE");
    const char *src = e ? "env" : "default";
    int v = e ? atoi(e) : -1;
+   bool given = e != NULL; /* an explicit value, valid or not */
 
 #ifdef __ANDROID__
    if (!e) {
@@ -184,12 +190,15 @@ radv_xclipse_mtype(struct radv_amdgpu_winsys *ws)
       if (__system_property_get("debug.radv_xclipse_mtype", pbuf) > 0 && pbuf[0]) {
          v = atoi(pbuf);
          src = "prop";
+         given = v >= 0; /* a negative property value falls back to the chip default, as before */
       }
    }
 #endif
 
+   is_default = false;
    if (v < 0 && ws->info.pci_id == 0x73a0) {
       v = 0; /* PAL parity on our chip */
+      is_default = !given;
       if (!e)
          src = "default(0x73a0 PAL parity)";
    }
@@ -199,8 +208,11 @@ radv_xclipse_mtype(struct radv_amdgpu_winsys *ws)
 
    /* Log both arms. */
    static const char *const names[] = {"none/PAL", "NC", "WC", "CC", "UC", "RW"};
-   AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[ARM] mtype=%d (%s) -- VA maps get %s",
-                       mt, src, mt >= 0 ? names[mt] : "upstream (CC on GFX9+, UC on GL2_BYPASS)");
+   AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[ARM] mtype=%d (%s) -- VA maps get %s", mt, src,
+                   mt >= 0 ? (is_default ? "none/PAL, UC on GL2_BYPASS" : names[mt])
+                           : "upstream (CC on GFX9+, UC on GL2_BYPASS)");
+   if (from_default)
+      *from_default = is_default;
    return mt;
 }
 
@@ -219,12 +231,25 @@ radv_amdgpu_bo_va_op(struct radv_amdgpu_winsys *ws, uint32_t bo_handle, uint64_t
        * Untested: concurrent CPU/GPU access to persistent mappings. CC on GFX9+ is upstream.
        *   RADV_XCLIPSE_MTYPE / debug.radv_xclipse_mtype
        *   0=none (default on 0x73a0)  1=NC  2=WC  3=CC (upstream)  4=UC  5=RW;  -1/unset elsewhere
+       * The default (no env, no property) is the one exception to "none": GL2_BYPASS BOs get UC,
+       * exactly the set upstream maps UC. An explicit RADV_XCLIPSE_MTYPE still forces one MTYPE
+       * for every BO.
        */
-      const int mt = radv_xclipse_mtype(ws);
+      bool from_default = false;
+      const int mt = radv_xclipse_mtype(ws, &from_default);
       if (mt >= 0) {
          static const uint64_t mtv[] = {0, AMDGPU_VM_MTYPE_NC, AMDGPU_VM_MTYPE_WC,
                                         AMDGPU_VM_MTYPE_CC, AMDGPU_VM_MTYPE_UC, AMDGPU_VM_MTYPE_RW};
-         flags |= mtv[mt];
+         /* The chip default (always mt == 0) keeps PAL parity except where upstream maps UC
+          * because the BO is GL2_BYPASS: the CPU and the GPU share those (events, fences, the
+          * device-coherent memory types, WSI prime buffers), and under "no MTYPE" the GPU kept a
+          * stale L2 line of the event the emulator's launch probe waits on (P0, 2026-12-13).
+          * Imported BOs stay at PAL parity, as upstream leaves them. */
+         if (from_default && !(bo_flags & RADV_XCLIPSE_VA_MTYPE_DEFAULT) && (bo_flags & RADEON_FLAG_GL2_BYPASS) &&
+             ws->info.gfx_level >= GFX9)
+            flags |= AMDGPU_VM_MTYPE_UC;
+         else
+            flags |= mtv[mt];
       } else if (bo_flags & RADV_XCLIPSE_VA_MTYPE_DEFAULT) {
          /* PAL maps imported gralloc/scanout buffers with no MTYPE bits (0x0e vs RADV's 0x6e). */
       } else if ((bo_flags & RADEON_FLAG_GL2_BYPASS) && ws->info.gfx_level >= GFX9) {
