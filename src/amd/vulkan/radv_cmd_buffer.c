@@ -12040,6 +12040,9 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
    render->active = true;
    render->has_image_views = true;
    render->flags = pRenderingInfo->flags;
+#ifdef __ANDROID__
+   render->has_depth_attachment = pRenderingInfo->pDepthAttachment && pRenderingInfo->pDepthAttachment->imageView;
+#endif
    render->area = pRenderingInfo->renderArea;
    render->view_mask = pRenderingInfo->viewMask;
    render->layer_count = pRenderingInfo->layerCount;

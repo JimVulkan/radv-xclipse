@@ -342,6 +342,26 @@ build_occlusion_query_shader(uint64_t enabled_rb_mask, uint32_t max_render_backe
    return b.shader;
 }
 
+#ifdef __ANDROID__
+/* Order the next Xclipse 950 begin dump after the previous precise end dump.
+ * Consume the pending wait once, within the same rendering.
+ */
+static bool
+radv_needs_query_boundary_wait(struct radv_cmd_buffer *cb, bool ending, bool precise, bool uses_xclipse_stat_dump)
+{
+   struct radv_rendering_state *r = &cb->state.render;
+   const bool supported = uses_xclipse_stat_dump && cb->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY && r->active &&
+                          r->has_depth_attachment && !r->view_mask && r->layer_count == 1 &&
+                          !(r->flags & (VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT)) &&
+                          !cb->state.inherited_occlusion_queries &&
+                          cb->state.active_occlusion_queries == (ending ? 0 : 1);
+   const bool before = r->pending_precise_query_end;
+   const bool wait = supported && !ending && before;
+   r->pending_precise_query_end = supported && ending && precise;
+   return wait;
+}
+#endif
+
 static void
 radv_begin_occlusion_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va, VkQueryControlFlags flags)
 {
@@ -373,6 +393,17 @@ radv_begin_occlusion_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va, VkQu
       }
    }
 
+#ifdef __ANDROID__
+   if (radv_needs_query_boundary_wait(
+          cmd_buffer, false, flags & VK_QUERY_CONTROL_PRECISE_BIT,
+          pdev->info.xclipse_model == AC_XCLIPSE_950 && radv_occlusion_uses_pixel_pipe_stat_dump(&pdev->info))) {
+      /* Keep the release, wait and following dump in a single reservation. */
+      radeon_check_space(device->ws, cs->b, 256);
+      cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_BOTTOM_OF_PIPE;
+      radv_emit_cache_flush(cmd_buffer, false);
+      radeon_check_space(device->ws, cs->b, 11);
+   }
+#endif
    radv_emit_event_write(&pdev->info, cmd_buffer->cs, RADV_EVENT_WRITE_OCCLUSION_QUERY, va);
 }
 
@@ -393,6 +424,9 @@ radv_end_occlusion_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va)
 
    radeon_check_space(device->ws, cs->b, 14);
 
+#ifdef __ANDROID__
+   const bool precise_query = cmd_buffer->state.perfect_occlusion_queries_enabled;
+#endif
    cmd_buffer->state.active_occlusion_queries--;
    if (cmd_buffer->state.active_occlusion_queries == 0) {
       /* Reset the perfect occlusion queries hint now that no
@@ -404,6 +438,11 @@ radv_end_occlusion_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va)
    }
 
    radv_emit_event_write(&pdev->info, cmd_buffer->cs, RADV_EVENT_WRITE_OCCLUSION_QUERY, va + 8);
+#ifdef __ANDROID__
+   radv_needs_query_boundary_wait(
+      cmd_buffer, true, precise_query,
+      pdev->info.xclipse_model == AC_XCLIPSE_950 && radv_occlusion_uses_pixel_pipe_stat_dump(&pdev->info));
+#endif
 }
 
 static void

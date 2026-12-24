@@ -182,6 +182,10 @@ struct radv_attachment {
 };
 
 struct radv_rendering_state {
+#ifdef __ANDROID__
+   bool has_depth_attachment;
+   bool pending_precise_query_end;
+#endif
    bool active;
    bool has_image_views;
    VkRenderingFlags flags;
