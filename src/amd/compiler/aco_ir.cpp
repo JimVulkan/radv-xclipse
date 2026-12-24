@@ -117,7 +117,8 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
       program->dev.vgpr_limit = util_round_down_npot(vgpr_limit, program->dev.vgpr_alloc_granule);
    }
 
-   program->dev.scratch_alloc_granule = program->gfx_level >= GFX11 ? 256 : 1024;
+   /* Scratch ring registers follow the hardware GFX level, even with a newer shader ISA. */
+   program->dev.scratch_alloc_granule = options->compiler_info->gfx_level >= GFX11 ? 256 : 1024;
 
    /* XNACK replay can be used for demand paging and page migration.
     * This is only relevant to GPGPU programming with unified shared memory.
