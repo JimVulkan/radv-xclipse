@@ -834,6 +834,9 @@ void
 ac_init_compute_preamble_state(const struct ac_preamble_state *state,
                                struct ac_pm4_state *pm4);
 
+uint32_t
+ac_get_spi_shader_pgm_rsrc3_ps(const struct radeon_info *info, bool extra_lds);
+
 void
 ac_init_graphics_preamble_state(const struct ac_preamble_state *state,
                                 struct ac_pm4_state *pm4);

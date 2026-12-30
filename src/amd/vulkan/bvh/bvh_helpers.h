@@ -138,4 +138,12 @@ spirv_instruction(set = "MesaInternal", id = SpvOpFConvertRDMesa) float16_t radv
 #define RADV_TEST_BUILD_FLAG_USE_BOX16 ((BUILD_FLAGS & RADV_BUILD_FLAG_USE_BOX16) != 0)
 #endif
 
+#if ((VK_USED_BUILD_FLAGS & RADV_BUILD_FLAG_HP64) != 0)
+#define RADV_TEST_BUILD_FLAG_HP64 ((BUILD_FLAGS & RADV_BUILD_FLAG_HP64) != 0)
+#endif
+
+#if ((VK_USED_BUILD_FLAGS & RADV_BUILD_FLAG_HP64_WIDE) != 0)
+#define RADV_TEST_BUILD_FLAG_HP64_WIDE ((BUILD_FLAGS & RADV_BUILD_FLAG_HP64_WIDE) != 0)
+#endif
+
 #endif /* BUILD_HELPERS_H */

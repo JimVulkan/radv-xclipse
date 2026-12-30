@@ -1150,6 +1150,7 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
                                       struct ac_cmdbuf **postamble_cs, unsigned postamble_count, bool uses_shadow_regs,
                                       bool secure)
 {
+   const bool emit_signal = sem_info->cs_emit_signal;
    VkResult result;
 
    /* Last CS is "the gang leader", its IP type determines which fence to signal. */
@@ -1191,6 +1192,10 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
       const unsigned ib_per_submit = RADV_MAX_IBS_PER_SUBMIT - preamble_count - postamble_count;
       unsigned num_submitted_ibs = 0;
       unsigned ibs_per_ip[AMD_NUM_IP_TYPES] = {0};
+
+      /* The postambles go last but count towards the limits too. */
+      for (unsigned i = 0; i < postamble_count; ++i)
+         ibs_per_ip[radv_amdgpu_cs(postamble_cs[i])->hw_ip]++;
 
       /* Copy preambles to the submission. */
       for (unsigned i = 0; i < preamble_count; ++i) {
@@ -1267,7 +1272,11 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
          ibs_per_ip[cs->hw_ip]++;
       }
 
-      assert(num_submitted_ibs > preamble_count);
+      /* A CS that can't be chained and has more IBs than the kernel takes: it never fits. */
+      if (num_submitted_ibs == preamble_count) {
+         result = VK_ERROR_UNKNOWN;
+         goto fail;
+      }
 
       /* Copy postambles to the submission. */
       for (unsigned i = 0; i < postamble_count; ++i) {
@@ -1282,11 +1291,13 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
          ib = radv_amdgpu_cs_ib_to_info(cs, cs->ib_buffers[0]);
 
          ibs[num_submitted_ibs++] = ib;
-         ibs_per_ip[cs->hw_ip]++;
       }
 
-      /* Submit the CS. */
+      /* Submit the CS. The semaphores and the queue's syncobj are signaled by the last part only: a
+       * thread already waiting for a timeline point would otherwise wake up after the first one.
+       */
       request.number_of_ibs = num_submitted_ibs;
+      sem_info->cs_emit_signal = emit_signal && cs_idx == cs_count;
       result = radv_amdgpu_cs_submit(ctx, &request, sem_info);
       if (result != VK_SUCCESS)
          goto fail;
@@ -2048,13 +2059,15 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
    bool has_user_fence = radv_amdgpu_cs_has_user_fence(ctx, request);
    uint32_t queue_syncobj = radv_amdgpu_ctx_queue_syncobj(ctx, request->ip_type, request->ring);
    bool *queue_syncobj_wait = &ctx->queue_syncobj_wait[request->ip_type][request->ring];
-   uint32_t pace_syncobj;
-   uint64_t pace_wait, pace_signal;
+   uint32_t pace_syncobj = 0;
+   uint64_t pace_wait = 0, pace_signal = 0;
 
    if (!queue_syncobj)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   radv_xclipse_pace_begin(ctx, request, &pace_syncobj, &pace_wait, &pace_signal);
+   /* The pace point needs the signal chunk, which only the last part of a split submit has. */
+   if (sem_info->cs_emit_signal)
+      radv_xclipse_pace_begin(ctx, request, &pace_syncobj, &pace_wait, &pace_signal);
 
    size = request->number_of_ibs + 1 + (has_user_fence ? 1 : 0) + 1 /* bo list */ + 3 + 1 /* pace wait */;
 
@@ -2141,7 +2154,7 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
    }
 
    /* The kernel takes one signal chunk per CS, so the pace point rides in this one. pace_syncobj is
-    * only set with timeline syncobjs, and cs_emit_signal is always set. */
+    * only set with timeline syncobjs and cs_emit_signal. */
    assert(!pace_syncobj || sem_info->cs_emit_signal);
    if (sem_info->cs_emit_signal) {
       if (ctx->ws->info.has_timeline_syncobj) {

@@ -12,6 +12,7 @@
 #define RADV_BUFFER_H
 
 #include "radv_radeon_winsys.h"
+#include "radv_xclipse_memstat.h"
 
 #include "vk_buffer.h"
 
@@ -34,6 +35,8 @@ VkResult radv_create_buffer(struct radv_device *device, const VkBufferCreateInfo
 VkResult radv_bo_create(struct radv_device *device, struct vk_object_base *object, uint64_t size, unsigned alignment,
                         enum radeon_bo_domain domain, enum radeon_bo_flag flags, unsigned priority, uint64_t address,
                         bool is_internal, struct radeon_winsys_bo **out_bo);
+
+#define radv_bo_create(...) (radv_xclipse_memstat_owner = __func__, radv_bo_create(__VA_ARGS__))
 
 VkResult radv_bo_virtual_bind(struct radv_device *device, struct vk_object_base *object,
                               struct radeon_winsys_bo *parent, uint64_t offset, uint64_t size,

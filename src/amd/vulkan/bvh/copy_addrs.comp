@@ -53,6 +53,26 @@ main(void)
             DEREF(instance_node).pointer_flags_bvh_addr =
                (pointer_flags_bvh_addr & 0xFFC0000000000000ul) | addr_to_node(blas_addr + bvh_offset);
          }
+      } else if (RADV_TEST_BUILD_FLAG_HP64) {
+         uint32_t instance_offset = DEREF(REF(uint32_t)(accel_struct_addr + (header.leaf_node_offsets_offset + i * 4)));
+         /* Inactive instance */
+         if (instance_offset == RADV_BVH_INVALID_NODE) {
+            if (args.mode == RADV_COPY_MODE_SERIALIZE)
+               DEREF(INDEX(uint64_t, blas_addrs, i)) = 0ul;
+            continue;
+         }
+
+         REF(radv_hp64_instance_node) instance_node =
+            REF(radv_hp64_instance_node)(accel_struct_addr + (header.bvh_offset + instance_offset));
+         uint32_t bvh_offset = DEREF(instance_node).bvh_offset;
+         uint64_t bvh_ptr = DEREF(instance_node).bvh_ptr;
+         if (args.mode == RADV_COPY_MODE_SERIALIZE) {
+            DEREF(INDEX(uint64_t, blas_addrs, i)) = node_to_addr(bvh_ptr) - bvh_offset;
+         } else {
+            /* Replace the address while keeping the pointer flags. */
+            DEREF(instance_node).bvh_ptr =
+               (bvh_ptr & 0xFFC0000000000000ul) | addr_to_node(DEREF(INDEX(uint64_t, blas_addrs, i)) + bvh_offset);
+         }
       } else {
          REF(radv_bvh_instance_node) instance_node =
             INDEX(radv_bvh_instance_node, accel_struct_addr + header.leaf_nodes_offset, i);

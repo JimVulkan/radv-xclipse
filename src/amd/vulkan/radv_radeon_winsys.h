@@ -267,6 +267,12 @@ struct radeon_winsys {
 
    VkResult (*buffer_make_resident)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo, bool resident);
 
+   /* Xclipse: free the pages of a buffer and keep its address (reads zero until swapped in), and give
+    * it new pages. The contents are the caller's business. */
+   bool (*buffer_can_swap)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo);
+   VkResult (*buffer_swap_out)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo);
+   VkResult (*buffer_swap_in)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo);
+
    VkResult (*ctx_create)(struct radeon_winsys *ws, enum radeon_ctx_priority priority, struct radeon_winsys_ctx **ctx);
    void (*ctx_destroy)(struct radeon_winsys_ctx *ctx);
 

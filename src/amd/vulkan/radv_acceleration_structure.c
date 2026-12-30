@@ -53,6 +53,14 @@ static const uint32_t leaf_spv[] = {
 #include "bvh/radv_leaf.spv.h"
 };
 
+static const uint32_t leaf_hp64_spv[] = {
+#include "bvh/radv_leaf_hp64.spv.h"
+};
+
+static const uint32_t leaf_hp64_wide_spv[] = {
+#include "bvh/radv_leaf_hp64_wide.spv.h"
+};
+
 struct acceleration_structure_layout {
    uint32_t geometry_info_offset;
    uint32_t leaf_node_offsets_offset;
@@ -76,7 +84,7 @@ radv_get_acceleration_structure_layout(struct radv_device *device,
 {
    const struct radv_physical_device *pdev = radv_device_physical(device);
 
-   uint32_t internal_node_max_child_count = radv_use_bvh8(pdev) ? 8 : 4;
+   uint32_t internal_node_max_child_count = radv_use_bvh8(pdev) || pdev->xclipse_bvh_hp64_wide ? 8 : 4;
    /* There are no internal nodes with only one child node except the root node which does't matter here. */
    uint32_t last_internal_node_min_child_count = 2;
    /* With pair compression on GFX12, internal nodes with two triangles are always collapsed so they don't exist. the
@@ -123,14 +131,25 @@ radv_get_acceleration_structure_layout(struct radv_device *device,
       }
    }
 
-   uint32_t internal_node_size =
-      radv_use_bvh8(pdev) ? sizeof(struct radv_gfx12_box_node) : sizeof(struct radv_bvh_box32_node);
+   uint32_t internal_node_size = sizeof(struct radv_bvh_box32_node);
+   if (radv_use_bvh8(pdev))
+      internal_node_size = sizeof(struct radv_gfx12_box_node);
+   else if (radv_use_bvh_hp64(pdev))
+      internal_node_size = sizeof(struct radv_bvh_hp64_node) * (pdev->xclipse_bvh_hp64_wide ? 2 : 1);
+
+   uint64_t internal_size = (uint64_t)internal_node_size * internal_count;
+   /* The children of a wide node start at a multiple of 128 bytes, see encode.comp, so there are 64 bytes of padding
+    * after an odd number of leaf nodes. In the worst case, every node with other box nodes below it has one leaf node,
+    * and all the other nodes have two: 7 * 128 + 64 bytes for every 13 leaf nodes. A single leaf node needs 192.
+    */
+   if (pdev->xclipse_bvh_hp64_wide && bvh_leaf_size == 64)
+      internal_size = MAX2(align64(DIV_ROUND_UP(960ull * state->leaf_node_count, 13), 64), 192);
 
    uint32_t hw_leaf_node_count = state->leaf_node_count;
    if (state->config.build_flags & RADV_BUILD_FLAG_BATCH_COMPRESS_TRIANGLES)
       hw_leaf_node_count = DIV_ROUND_UP(hw_leaf_node_count, 2);
 
-   uint64_t bvh_size = bvh_leaf_size * hw_leaf_node_count + internal_node_size * internal_count;
+   uint64_t bvh_size = bvh_leaf_size * hw_leaf_node_count + internal_size;
    uint32_t offset = 0;
    if (state->config.build_flags & RADV_BUILD_FLAG_BVH8)
       offset += sizeof(struct radv_accel_struct_header_gfx12);
@@ -142,8 +161,8 @@ radv_get_acceleration_structure_layout(struct radv_device *device,
       offset += sizeof(struct radv_accel_struct_geometry_info) * state->build_info->geometryCount;
    }
 
-   /* On GFX12, we need additional space for leaf node offsets since they do not have the same
-    * order as the application provided data.
+   /* On GFX12 and with HP64 nodes, we need additional space for leaf node offsets since they do not have
+    * the same order as the application provided data.
     */
    accel_struct->leaf_node_offsets_offset = offset;
    if (state->config.build_flags & RADV_BUILD_FLAG_WRITE_LEAF_NODE_OFFSETS)
@@ -155,7 +174,7 @@ radv_get_acceleration_structure_layout(struct radv_device *device,
       offset += bvh_size / 64 * 4;
 
    /* The BVH and hence bvh_offset needs 64 byte alignment for RT nodes. */
-   offset = align(offset, radv_use_bvh8(pdev) ? 128 : 64);
+   offset = align(offset, radv_use_bvh8(pdev) || pdev->xclipse_bvh_hp64_wide ? 128 : 64);
    accel_struct->bvh_offset = offset;
 
    /* root node */
@@ -166,9 +185,17 @@ radv_get_acceleration_structure_layout(struct radv_device *device,
       offset += bvh_leaf_size * hw_leaf_node_count;
    }
 
+   /* All nodes share the space after the root node. */
+   if (radv_use_bvh_hp64(pdev))
+      offset -= bvh_leaf_size * hw_leaf_node_count;
+
    accel_struct->internal_nodes_offset = offset;
+
+   if (radv_use_bvh_hp64(pdev))
+      offset += bvh_leaf_size * hw_leaf_node_count;
+
    /* Factor out the root node. */
-   offset += internal_node_size * (internal_count - 1);
+   offset += internal_size - internal_node_size;
    if (state->config.build_flags & RADV_BUILD_FLAG_BATCH_COMPRESS_TRIANGLES)
       offset += bvh_leaf_size * hw_leaf_node_count;
 
@@ -192,6 +219,22 @@ radv_get_update_scratch_layout(struct radv_device *device, const struct vk_accel
       offset += sizeof(vk_aabb) * state->internal_node_count;
    }
 
+   if (radv_use_bvh_hp64(pdev)) {
+      /* Leaf and internal nodes are mixed, both arrays are indexed with the node offset / 64. */
+      struct acceleration_structure_layout accel_struct;
+      radv_get_acceleration_structure_layout(device, state, &accel_struct);
+      uint32_t node_count = (accel_struct.size - accel_struct.bvh_offset) / 64;
+
+      scratch->bounds_offsets = offset;
+      offset += sizeof(vk_aabb) * node_count;
+
+      scratch->internal_ready_count_offset = offset;
+      offset += sizeof(uint32_t) * node_count;
+
+      scratch->size = offset;
+      return;
+   }
+
    scratch->internal_ready_count_offset = offset;
    offset += sizeof(uint32_t) * state->internal_node_count;
 
@@ -211,6 +254,8 @@ radv_GetAccelerationStructureBuildSizesKHR(VkDevice _device, VkAccelerationStruc
    STATIC_ASSERT(sizeof(struct radv_bvh_instance_node) == 128);
    STATIC_ASSERT(sizeof(struct radv_bvh_box16_node) == 64);
    STATIC_ASSERT(sizeof(struct radv_bvh_box32_node) == 128);
+   STATIC_ASSERT(sizeof(struct radv_bvh_hp64_node) == 64);
+   STATIC_ASSERT(sizeof(struct radv_hp64_instance_node) == 128);
    STATIC_ASSERT(sizeof(struct radv_gfx12_box_node) == RADV_GFX12_BVH_NODE_SIZE);
    STATIC_ASSERT(sizeof(struct radv_gfx12_primitive_node) == RADV_GFX12_BVH_NODE_SIZE);
    STATIC_ASSERT(sizeof(struct radv_gfx12_instance_node) == RADV_GFX12_BVH_NODE_SIZE);
@@ -263,11 +308,15 @@ radv_default_build_flags(const struct radv_physical_device *pdev)
    uint32_t flags = 0;
    if (radv_use_bvh8(pdev))
       flags |= RADV_BUILD_FLAG_BVH8;
+   if (radv_use_bvh_hp64(pdev))
+      flags |= RADV_BUILD_FLAG_HP64;
+   if (pdev->xclipse_bvh_hp64_wide)
+      flags |= RADV_BUILD_FLAG_HP64_WIDE;
    if (!radv_emulate_rt(pdev)) {
       /* gfx11 box intersection tests can return garbage with infs and non-standard box sorting */
       if (pdev->info.gfx_level == GFX11)
          flags |= RADV_BUILD_FLAG_NO_INFS;
-      if (pdev->info.gfx_level >= GFX11)
+      if (pdev->info.gfx_level >= GFX11 || radv_use_bvh_hp64(pdev))
          flags |= VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS;
    }
 
@@ -309,6 +358,11 @@ radv_get_build_config(VkDevice _device, struct vk_acceleration_structure_build_s
          else
             state->config.build_flags |= RADV_BUILD_FLAG_BATCH_COMPRESS_TRIANGLES;
       }
+   } else if (radv_use_bvh_hp64(pdev)) {
+      /* Updates and (de)serialization need to find the leaf nodes. */
+      if ((state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR) ||
+          state->build_info->type != VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR)
+         state->config.build_flags |= RADV_BUILD_FLAG_WRITE_LEAF_NODE_OFFSETS;
    } else if (!radv_emulate_rt(pdev)) {
       if (!(state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR))
          state->config.build_flags |= RADV_BUILD_FLAG_USE_BOX16;
@@ -459,6 +513,7 @@ radv_update_as(VkCommandBuffer commandBuffer, struct vk_device *vk_device, struc
          .src = vk_acceleration_structure_get_va(src),
          .dst = vk_acceleration_structure_get_va(dst),
          .internal_ready_count = state->build_info->scratchData.deviceAddress + layout.internal_ready_count_offset,
+         .bounds = state->build_info->scratchData.deviceAddress + layout.bounds_offsets,
          .leaf_node_count = state->leaf_node_count,
       };
 
@@ -594,6 +649,7 @@ radv_encode_as(VkCommandBuffer commandBuffer, struct vk_device *vk_device, struc
          .output_bvh = vk_acceleration_structure_get_va(dst) + layout.bvh_offset,
          .header = intermediate_header_addr,
          .output_bvh_offset = layout.bvh_offset,
+         .leaf_node_offsets_offset = layout.leaf_node_offsets_offset,
          .leaf_node_count = state->leaf_node_count,
          .geometry_type = vk_get_as_geometry_type(state->build_info),
       };
@@ -971,6 +1027,24 @@ radv_encode(VkCommandBuffer commandBuffer, struct vk_device *vk_device, struct v
       }
    }
 
+   if (radv_use_bvh_hp64(pdev)) {
+      /* The encode shader only sees active instances, mark the other ones for (de)serialization. */
+      for (uint32_t i = 0; i < build_count; i++) {
+         const struct vk_acceleration_structure_build_state *state = &states[i];
+         if (state->config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE || !state->leaf_node_count ||
+             state->build_info->type != VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
+            continue;
+
+         VK_FROM_HANDLE(vk_acceleration_structure, dst, state->build_info->dstAccelerationStructure);
+
+         struct acceleration_structure_layout layout;
+         radv_get_acceleration_structure_layout(device, state, &layout);
+
+         radv_fill_memory(cmd_buffer, vk_acceleration_structure_get_va(dst) + layout.leaf_node_offsets_offset,
+                          state->leaf_node_count * 4, RADV_BVH_INVALID_NODE, VK_ADDRESS_COPY_DEVICE_LOCAL_BIT_KHR, false);
+      }
+   }
+
    if (has_update) {
       if (!flushed_compute_after_init_update_scratch) {
          vk_bvh_build_barrier_compute_to_compute(commandBuffer, false);
@@ -1206,7 +1280,13 @@ radv_device_init_accel_struct_build_state(struct radv_device *device)
       .encode = radv_encode,
    };
 
-   if (!radv_use_bvh8(pdev)) {
+   if (pdev->xclipse_bvh_hp64_wide) {
+      device->meta_state.accel_struct_build.build_ops.leaf_spirv_override = leaf_hp64_wide_spv;
+      device->meta_state.accel_struct_build.build_ops.leaf_spirv_override_size = sizeof(leaf_hp64_wide_spv);
+   } else if (radv_use_bvh_hp64(pdev)) {
+      device->meta_state.accel_struct_build.build_ops.leaf_spirv_override = leaf_hp64_spv;
+      device->meta_state.accel_struct_build.build_ops.leaf_spirv_override_size = sizeof(leaf_hp64_spv);
+   } else if (!radv_use_bvh8(pdev)) {
       device->meta_state.accel_struct_build.build_ops.leaf_spirv_override = leaf_spv;
       device->meta_state.accel_struct_build.build_ops.leaf_spirv_override_size = sizeof(leaf_spv);
    }

@@ -901,6 +901,34 @@ factor_remap_src(nir_src *src, void *data)
    return true;
 }
 
+/* Accesses to variables with a dynamic index can be lowered to a search over all elements, so every
+ * copy of the loop can get as large as the arrays. The loop's cost only counts one instruction.
+ */
+static unsigned
+indirect_array_cost(nir_loop *loop)
+{
+   const nir_variable_mode modes = nir_var_function_temp | nir_var_shader_temp | nir_var_shader_call_data |
+                                   nir_var_ray_hit_attrib | nir_var_shader_in | nir_var_shader_out;
+   unsigned cost = 0;
+
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_deref)
+            continue;
+
+         nir_deref_instr *deref = nir_instr_as_deref(instr);
+         if (deref->deref_type != nir_deref_type_array || !nir_deref_mode_may_be(deref, modes) ||
+             nir_src_is_const(deref->arr.index))
+            continue;
+
+         nir_deref_instr *parent = nir_deref_instr_parent(deref);
+         if (parent)
+            cost += glsl_type_is_array(parent->type) ? glsl_get_length(parent->type) : 4;
+      }
+   }
+   return cost;
+}
+
 /* The unroll factor for a loop with an exact trip count that is too long to unroll fully: the
  * largest k in 8, 4, 2 that divides the trip count, leaves at least two iterations and keeps k times
  * the loop's cost within options->loop_unroll_factor_max_cost. 0 means leave the loop alone.
@@ -917,8 +945,10 @@ exact_unroll_factor(nir_shader *shader, nir_loop *loop, bool has_nested_loop)
        !list_is_singular(&li->loop_terminator_list))
       return 0;
 
+   const unsigned cost = li->instr_cost + indirect_array_cost(loop);
+
    for (unsigned k = 8; k >= 2; k /= 2) {
-      if (li->max_trip_count % k == 0 && li->max_trip_count / k >= 2 && li->instr_cost * k <= max_cost)
+      if (li->max_trip_count % k == 0 && li->max_trip_count / k >= 2 && cost * k <= max_cost)
          return k;
    }
    return 0;

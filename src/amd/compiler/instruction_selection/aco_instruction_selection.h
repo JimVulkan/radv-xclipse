@@ -304,6 +304,7 @@ Temp lanecount_to_mask(isel_context* ctx, Temp count, unsigned bit_offset);
 void emit_barrier(Builder& bld, memory_sync_info sync, sync_scope exec_scope,
                   aco_opcode op = aco_opcode::p_barrier);
 void build_end_with_regs(isel_context* ctx, std::vector<Operand>& regs);
+bool is_split_param(const parameter_info& info);
 Instruction* add_startpgm(struct isel_context* ctx, bool is_callee = false);
 void finish_program(isel_context* ctx);
 

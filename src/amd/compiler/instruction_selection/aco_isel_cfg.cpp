@@ -300,6 +300,7 @@ begin_divergent_if_then(isel_context* ctx, Temp cond, nir_selection_control sel_
    bool never_taken = sel_ctrl == nir_selection_control_divergent_always_taken;
    branch->branch().rarely_taken = sel_ctrl == nir_selection_control_flatten || never_taken;
    branch->branch().never_taken = never_taken;
+   branch->branch().mostly_taken = sel_ctrl == nir_selection_control_rarely_true;
    ctx->block->instructions.push_back(std::move(branch));
 
    ic.BB_if_idx = ctx->block->index;

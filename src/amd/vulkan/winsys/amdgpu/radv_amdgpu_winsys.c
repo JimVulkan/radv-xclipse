@@ -186,6 +186,7 @@ radv_amdgpu_winsys_destroy(struct radeon_winsys *rws)
 
    ac_drm_cs_destroy_syncobj(ws->dev, ws->vm_timeline_syncobj);
    simple_mtx_destroy(&ws->vm_ioctl_lock);
+   simple_mtx_destroy(&ws->sparse_range_lock);
 
    if (ws->bo_history_logfile)
       fclose(ws->bo_history_logfile);
@@ -282,6 +283,7 @@ radv_amdgpu_winsys_create(int fd, const struct radeon_info *info, const BITSET_W
    }
 
    simple_mtx_init(&ws->vm_ioctl_lock, mtx_plain);
+   simple_mtx_init(&ws->sparse_range_lock, mtx_plain);
 
    ws->perftest = perftest_flags;
    ws->debug_vm = BITSET_TEST(debug_flags, RADV_DEBUG_VM);

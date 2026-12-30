@@ -2607,6 +2607,10 @@ print_if(nir_if *if_stmt, print_state *state, unsigned tabs)
    case nir_selection_control_dont_flatten:
       fprintf(fp, "  // don't flatten");
       break;
+   case nir_selection_control_rarely_true:
+      fprintf(fp, "  // rarely true");
+      break;
+
    case nir_selection_control_divergent_always_taken:
       fprintf(fp, "  // divergent always taken");
       break;

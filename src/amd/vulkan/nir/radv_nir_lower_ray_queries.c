@@ -20,6 +20,7 @@
  * needed. However, we keep a large stack size to avoid it being put into registers, which hurts
  * occupancy. */
 #define MAX_SCRATCH_STACK_ENTRY_COUNT 76
+#define SCRATCH_STACK_ENTRY_COUNT     32
 
 enum radv_ray_intersection_field {
    radv_ray_intersection_primitive_addr,
@@ -80,6 +81,7 @@ enum radv_ray_query_field {
    radv_ray_query_trav_top_stack,
    radv_ray_query_trav_stack_low_watermark,
    radv_ray_query_trav_current_node,
+   radv_ray_query_trav_second_node,
    radv_ray_query_trav_previous_node,
    radv_ray_query_trav_parent_node,
    radv_ray_query_trav_instance_top_node,
@@ -120,6 +122,7 @@ radv_get_ray_query_type()
    FIELD(trav_top_stack, glsl_uint_type());
    FIELD(trav_stack_low_watermark, glsl_uint_type());
    FIELD(trav_current_node, glsl_uint_type());
+   FIELD(trav_second_node, glsl_uint_type());
    FIELD(trav_previous_node, glsl_uint_type());
    FIELD(trav_parent_node, glsl_uint_type());
    FIELD(trav_instance_top_node, glsl_uint_type());
@@ -148,8 +151,12 @@ struct ray_query_vars {
    nir_variable *var;
 
    bool use_bvh_stack_rtn;
+   bool scratch_stack;
+   uint32_t scratch_base;
    bool shared_stack;
    uint32_t shared_base;
+   /* Number of lanes that the shared stack is interleaved for. */
+   uint32_t shared_lanes;
    uint32_t stack_entries;
 
    nir_intrinsic_instr *initialize;
@@ -157,35 +164,69 @@ struct ray_query_vars {
 
 static void
 init_ray_query_vars(nir_shader *shader, const glsl_type *opaque_type, struct ray_query_vars *dst, const char *base_name,
-                    const struct radv_compiler_info *compiler_info)
+                    unsigned num_queries, const struct radv_compiler_info *compiler_info)
 {
    memset(dst, 0, sizeof(*dst));
 
    uint32_t workgroup_size =
       shader->info.workgroup_size[0] * shader->info.workgroup_size[1] * shader->info.workgroup_size[2];
-   uint32_t shared_stack_entries = shader->info.ray_queries == 1 ? 16 : 8;
+   /* Xclipse 920 and 940: 8 entries for a single query too, see radv_rt_stack_entries(). */
+   uint32_t shared_stack_entries = shader->info.ray_queries == 1 && !compiler_info->key.xclipse_rt_stack8 ? 16 : 8;
+
+   /* An iteration can push eight nodes with HP64 nodes, that would overflow a stack of eight all the time.
+    * Rays also lost hits with it. */
+   if (compiler_info->key.bvh_hp64)
+      shared_stack_entries = 16;
+
+   /* Pixel shaders have no workgroup, the extra LDS belongs to a single wave. Not with varyings on the
+    * Xclipse 920: any attribute together with extra LDS makes it a third slower, whatever the size of
+    * the stack (the vendor driver as well), and that is worse than scratch memory. On the 940 LDS wins
+    * with varyings too (rtbench one: 12.0 -> 11.5 ms).
+    */
+   const bool ps_lds_stack = shader->info.stage == MESA_SHADER_FRAGMENT && compiler_info->key.xclipse_ps_lds_stack &&
+                             num_queries == 1 &&
+                             (compiler_info->key.xclipse_ps_lds_varyings ||
+                              !(shader->info.inputs_read & ~VARYING_BIT_POS));
+   if (ps_lds_stack) {
+      workgroup_size = shader->info.max_subgroup_size;
+      if (!compiler_info->key.bvh_hp64)
+         shared_stack_entries = 8;
+   }
+
    /* ds_bvh_stack* instructions use a fixed stride of 32 dwords. */
    if (radv_use_bvh_stack_rtn(compiler_info))
       workgroup_size = align(workgroup_size, 32);
    uint32_t shared_stack_size = workgroup_size * shared_stack_entries * 4;
    uint32_t shared_offset = align(shader->info.shared_size, 4);
 
-   if (shader->info.stage != MESA_SHADER_COMPUTE || glsl_type_is_array(opaque_type) ||
+   if ((shader->info.stage != MESA_SHADER_COMPUTE && !ps_lds_stack) || glsl_type_is_array(opaque_type) ||
        shared_offset + shared_stack_size > compiler_info->ac->lds_size_per_workgroup) {
       dst->stack_entries = MAX_SCRATCH_STACK_ENTRY_COUNT;
+      if (!glsl_type_is_array(opaque_type)) {
+         /* Address the scratch memory directly instead of using an array in the ray query variable. A
+          * power of two makes wrapping around cheap, and an overflow is handled like the one of the
+          * much smaller shared stack.
+          */
+         dst->scratch_stack = true;
+         dst->stack_entries = SCRATCH_STACK_ENTRY_COUNT;
+         dst->scratch_base = align(shader->scratch_size, 16);
+         shader->scratch_size = dst->scratch_base + dst->stack_entries * 4;
+      }
    } else {
       if (radv_use_bvh_stack_rtn(compiler_info)) {
          /* The hardware ds_bvh_stack_rtn address can only encode a stack base up to 8191 dwords, or 16383 dwords on
-          * gfx12+.
+          * gfx12+ and with RT IP 3.0.
           */
          uint32_t num_wave32_groups = workgroup_size / 32;
          uint32_t max_group_stack_base = (num_wave32_groups - 1) * 32 * shared_stack_entries;
          uint32_t max_stack_base = (shared_offset / 4) + max_group_stack_base;
-         uint32_t max_hw_stack_base = compiler_info->ac->gfx_level >= GFX12 ? 16384 : 8192;
+         uint32_t max_hw_stack_base =
+            compiler_info->ac->gfx_level >= GFX12 || compiler_info->key.bvh_hp64 ? 16384 : 8192;
          dst->use_bvh_stack_rtn = max_stack_base < max_hw_stack_base;
       }
       dst->shared_stack = true;
       dst->shared_base = shared_offset;
+      dst->shared_lanes = workgroup_size;
       dst->stack_entries = shared_stack_entries;
 
       shader->info.shared_size = shared_offset + shared_stack_size;
@@ -196,12 +237,13 @@ init_ray_query_vars(nir_shader *shader, const glsl_type *opaque_type, struct ray
 }
 
 static void
-lower_ray_query(nir_shader *shader, nir_variable *ray_query, struct hash_table *ht,
+lower_ray_query(nir_shader *shader, nir_variable *ray_query, struct hash_table *ht, unsigned num_queries,
                 const struct radv_compiler_info *compiler_info)
 {
    struct ray_query_vars *vars = ralloc(ht, struct ray_query_vars);
 
-   init_ray_query_vars(shader, ray_query->type, vars, ray_query->name == NULL ? "" : ray_query->name, compiler_info);
+   init_ray_query_vars(shader, ray_query->type, vars, ray_query->name == NULL ? "" : ray_query->name, num_queries,
+                       compiler_info);
 
    _mesa_hash_table_insert(ht, ray_query, vars);
 }
@@ -315,12 +357,11 @@ lower_rq_initialize(nir_builder *b, nir_intrinsic_instr *instr, struct ray_query
    rq_store(b, rq, trav_bvh_base, bvh_base);
 
    if (vars->shared_stack) {
-      nir_def *stack_idx = nir_load_local_invocation_index(b);
+      nir_def *stack_idx = b->shader->info.stage == MESA_SHADER_FRAGMENT ? nir_load_subgroup_invocation(b)
+                                                                         : nir_load_local_invocation_index(b);
       if (vars->use_bvh_stack_rtn) {
-         uint32_t workgroup_size =
-            b->shader->info.workgroup_size[0] * b->shader->info.workgroup_size[1] * b->shader->info.workgroup_size[2];
-         nir_def *addr = radv_build_bvh_stack_rtn_addr(b, stack_idx, compiler_info, workgroup_size, vars->shared_base,
-                                                       vars->stack_entries);
+         nir_def *addr = radv_build_bvh_stack_rtn_addr(b, stack_idx, compiler_info, vars->shared_lanes,
+                                                       vars->shared_base, vars->stack_entries);
          rq_store(b, rq, trav_stack, addr);
          rq_store(b, rq, trav_stack_low_watermark, addr);
       } else {
@@ -333,7 +374,8 @@ lower_rq_initialize(nir_builder *b, nir_intrinsic_instr *instr, struct ray_query
       rq_store(b, rq, trav_stack_low_watermark, nir_imm_int(b, 0));
    }
 
-   rq_store(b, rq, trav_current_node, nir_imm_int(b, RADV_BVH_ROOT_NODE));
+   rq_store(b, rq, trav_current_node, nir_imm_int(b, radv_bvh_root_node(compiler_info)));
+   rq_store(b, rq, trav_second_node, nir_imm_int(b, RADV_BVH_INVALID_NODE));
    rq_store(b, rq, trav_previous_node, nir_imm_int(b, RADV_BVH_INVALID_NODE));
    rq_store(b, rq, trav_parent_node, nir_imm_int(b, RADV_BVH_INVALID_NODE));
    rq_store(b, rq, trav_instance_top_node, nir_imm_int(b, RADV_BVH_INVALID_NODE));
@@ -495,6 +537,8 @@ store_stack_entry(nir_builder *b, nir_def *index, nir_def *value, const struct r
 
    if (data->vars->shared_stack)
       nir_store_shared(b, value, index, .base = data->vars->shared_base, .align_mul = 4);
+   else if (data->vars->scratch_stack)
+      nir_store_scratch(b, value, nir_iadd_imm(b, index, data->vars->scratch_base), .align_mul = 4);
    else
       nir_store_deref(b, nir_build_deref_array(b, rq_deref(b, data->rq, stack), index), value, 0x1);
 }
@@ -506,6 +550,8 @@ load_stack_entry(nir_builder *b, nir_def *index, const struct radv_ray_traversal
 
    if (data->vars->shared_stack)
       return nir_load_shared(b, 1, 32, index, .base = data->vars->shared_base, .align_mul = 4);
+   else if (data->vars->scratch_stack)
+      return nir_load_scratch(b, 1, 32, nir_iadd_imm(b, index, data->vars->scratch_base), .align_mul = 4);
    else
       return nir_load_deref(b, nir_build_deref_array(b, rq_deref(b, data->rq, stack), index));
 }
@@ -539,6 +585,7 @@ lower_rq_proceed(nir_builder *b, nir_intrinsic_instr *instr, struct ray_query_va
       .top_stack = rq_deref(b, rq, trav_top_stack),
       .stack_low_watermark = rq_deref(b, rq, trav_stack_low_watermark),
       .current_node = rq_deref(b, rq, trav_current_node),
+      .second_node = rq_deref(b, rq, trav_second_node),
       .previous_node = rq_deref(b, rq, trav_previous_node),
       .parent_node = rq_deref(b, rq, trav_parent_node),
       .instance_top_node = rq_deref(b, rq, trav_instance_top_node),
@@ -577,12 +624,10 @@ lower_rq_proceed(nir_builder *b, nir_intrinsic_instr *instr, struct ray_query_va
       if (args.use_bvh_stack_rtn) {
          args.stack_stride = 1;
       } else {
-         uint32_t workgroup_size =
-            b->shader->info.workgroup_size[0] * b->shader->info.workgroup_size[1] * b->shader->info.workgroup_size[2];
-         args.stack_stride = workgroup_size * 4;
+         args.stack_stride = vars->shared_lanes * 4;
       }
    } else {
-      args.stack_stride = 1;
+      args.stack_stride = vars->scratch_stack ? 4 : 1;
    }
 
    rq_store(b, rq, break_flag, nir_imm_false(b));
@@ -623,11 +668,24 @@ radv_nir_lower_ray_queries(struct nir_shader *shader, const struct radv_compiler
    bool progress = false;
    struct hash_table *query_ht = _mesa_pointer_hash_table_create(NULL);
 
+   /* nir_opt_ray_query_ranges() may have merged queries since shader->info was gathered. */
+   unsigned num_queries = 0;
+   nir_foreach_variable_in_shader (var, shader) {
+      if (var->data.ray_query)
+         num_queries += MAX2(glsl_get_aoa_size(var->type), 1);
+   }
+   nir_foreach_function_impl (impl, shader) {
+      nir_foreach_function_temp_variable (var, impl) {
+         if (var->data.ray_query)
+            num_queries += MAX2(glsl_get_aoa_size(var->type), 1);
+      }
+   }
+
    nir_foreach_variable_in_list (var, &shader->variables) {
       if (!var->data.ray_query)
          continue;
 
-      lower_ray_query(shader, var, query_ht, compiler_info);
+      lower_ray_query(shader, var, query_ht, num_queries, compiler_info);
 
       progress = true;
    }
@@ -639,7 +697,7 @@ radv_nir_lower_ray_queries(struct nir_shader *shader, const struct radv_compiler
          if (!var->data.ray_query)
             continue;
 
-         lower_ray_query(shader, var, query_ht, compiler_info);
+         lower_ray_query(shader, var, query_ht, num_queries, compiler_info);
 
          progress = true;
       }

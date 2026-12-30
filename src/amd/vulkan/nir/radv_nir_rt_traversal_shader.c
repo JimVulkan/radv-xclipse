@@ -39,6 +39,7 @@ struct traversal_vars {
    nir_variable *top_stack;
    nir_variable *stack_low_watermark;
    nir_variable *current_node;
+   nir_variable *second_node;
    nir_variable *previous_node;
    nir_variable *parent_node;
    nir_variable *instance_top_node;
@@ -150,6 +151,7 @@ init_traversal_vars(nir_shader *shader, struct traversal_vars *vars)
    vars->stack_low_watermark =
       nir_variable_create(shader, nir_var_shader_temp, glsl_uint_type(), "traversal_stack_low_watermark");
    vars->current_node = nir_variable_create(shader, nir_var_shader_temp, glsl_uint_type(), "current_node;");
+   vars->second_node = nir_variable_create(shader, nir_var_shader_temp, glsl_uint_type(), "second_node");
    vars->previous_node = nir_variable_create(shader, nir_var_shader_temp, glsl_uint_type(), "previous_node");
    vars->parent_node = nir_variable_create(shader, nir_var_shader_temp, glsl_uint_type(), "parent_node");
    vars->instance_top_node = nir_variable_create(shader, nir_var_shader_temp, glsl_uint_type(), "instance_top_node");
@@ -178,6 +180,7 @@ map_traversal_vars(struct hash_table *var_remap, const struct traversal_vars *sr
    _mesa_hash_table_insert(var_remap, src->top_stack, dst->top_stack);
    _mesa_hash_table_insert(var_remap, src->stack_low_watermark, dst->stack_low_watermark);
    _mesa_hash_table_insert(var_remap, src->current_node, dst->current_node);
+   _mesa_hash_table_insert(var_remap, src->second_node, dst->second_node);
    _mesa_hash_table_insert(var_remap, src->previous_node, dst->previous_node);
    _mesa_hash_table_insert(var_remap, src->parent_node, dst->parent_node);
    _mesa_hash_table_insert(var_remap, src->instance_top_node, dst->instance_top_node);
@@ -833,9 +836,7 @@ radv_build_trace_ray_hit_token(nir_builder *b, struct traversal_data *data, nir_
    dst_addr = nir_iadd_imm(b, dst_addr, 4);
 
    nir_def *instance_id_and_hit_kind =
-      nir_load_global(b, 1, 32,
-                      nir_iadd_imm(b, nir_load_var(b, data->trav_vars.result.instance_addr),
-                                   offsetof(struct radv_bvh_instance_node, instance_id)));
+      radv_load_instance_id(data->compiler_info, b, nir_load_var(b, data->trav_vars.result.instance_addr));
    instance_id_and_hit_kind =
       nir_ior(b, instance_id_and_hit_kind, nir_ishl_imm(b, nir_load_var(b, data->trav_vars.result.hit_kind), 24));
    nir_store_global(b, instance_id_and_hit_kind, dst_addr, .align_mul = 4);
@@ -1234,6 +1235,7 @@ radv_build_traversal(const struct radv_compiler_info *compiler_info, struct radv
       .top_stack = nir_build_deref_var(b, data.trav_vars.top_stack),
       .stack_low_watermark = nir_build_deref_var(b, data.trav_vars.stack_low_watermark),
       .current_node = nir_build_deref_var(b, data.trav_vars.current_node),
+      .second_node = nir_build_deref_var(b, data.trav_vars.second_node),
       .previous_node = nir_build_deref_var(b, data.trav_vars.previous_node),
       .parent_node = nir_build_deref_var(b, data.trav_vars.parent_node),
       .instance_top_node = nir_build_deref_var(b, data.trav_vars.instance_top_node),
@@ -1250,7 +1252,7 @@ radv_build_traversal(const struct radv_compiler_info *compiler_info, struct radv
       bvh_offset = nir_load_global(
          b, 1, 32, nir_iadd_imm(b, params->accel_struct, offsetof(struct radv_accel_struct_header, bvh_offset)),
          .access = ACCESS_NON_WRITEABLE);
-      nir_store_var(b, data.trav_vars.current_node, nir_imm_int(b, RADV_BVH_ROOT_NODE), 0x1);
+      nir_store_var(b, data.trav_vars.current_node, nir_imm_int(b, radv_bvh_root_node(compiler_info)), 0x1);
    }
    nir_push_else(b, NULL);
    {
@@ -1270,7 +1272,7 @@ radv_build_traversal(const struct radv_compiler_info *compiler_info, struct radv
 
    if (radv_use_bvh_stack_rtn(compiler_info)) {
       stack_idx = radv_build_bvh_stack_rtn_addr(b, stack_idx, compiler_info, compiler_info->key.rt_wave_size, 0,
-                                                MAX_STACK_ENTRY_COUNT);
+                                                radv_rt_stack_entries(compiler_info));
       stack_stride = 1;
    } else {
       stack_idx = nir_imul_imm(b, stack_idx, sizeof(uint32_t));
@@ -1290,6 +1292,7 @@ radv_build_traversal(const struct radv_compiler_info *compiler_info, struct radv
 
    nir_store_var(b, data.trav_vars.stack, stack_idx, 1);
    nir_store_var(b, data.trav_vars.stack_low_watermark, nir_load_var(b, data.trav_vars.stack), 1);
+   nir_store_var(b, data.trav_vars.second_node, nir_imm_int(b, RADV_BVH_INVALID_NODE), 0x1);
    nir_store_var(b, data.trav_vars.previous_node, nir_imm_int(b, RADV_BVH_INVALID_NODE), 0x1);
    nir_store_var(b, data.trav_vars.parent_node, nir_imm_int(b, RADV_BVH_INVALID_NODE), 0x1);
    nir_store_var(b, data.trav_vars.instance_top_node, nir_imm_int(b, RADV_BVH_INVALID_NODE), 0x1);
@@ -1320,7 +1323,7 @@ radv_build_traversal(const struct radv_compiler_info *compiler_info, struct radv
       .dir = params->direction,
       .vars = trav_vars_args,
       .stack_stride = stack_stride,
-      .stack_entries = MAX_STACK_ENTRY_COUNT,
+      .stack_entries = radv_rt_stack_entries(compiler_info),
       .ignore_cull_mask = params->ignore_cull_mask,
       .write_ray_history = !!compiler_info->rra_trace->ray_history_addr,
       .set_flags = info ? info->set_flags : 0,
@@ -1381,7 +1384,7 @@ radv_build_traversal_shader(const struct radv_compiler_info *compiler_info, stru
    b.shader->info.api_subgroup_size = compiler_info->key.rt_wave_size;
    b.shader->info.max_subgroup_size = compiler_info->key.rt_wave_size;
    b.shader->info.min_subgroup_size = compiler_info->key.rt_wave_size;
-   b.shader->info.shared_size = compiler_info->key.rt_wave_size * MAX_STACK_ENTRY_COUNT * sizeof(uint32_t);
+   b.shader->info.shared_size = compiler_info->key.rt_wave_size * radv_rt_stack_entries(compiler_info) * sizeof(uint32_t);
 
    struct radv_nir_rt_traversal_params params = {0};
 

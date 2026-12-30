@@ -34,6 +34,8 @@
 struct match_state {
    unsigned fp_math_ctrl;
    uint8_t comm_op_direction;
+   /* The directions that the current attempt has looked at. */
+   uint8_t comm_op_used;
    unsigned variables_seen;
 
    /* Used for running the automaton on newly-constructed instructions. */
@@ -236,16 +238,19 @@ match_value(const nir_algebraic_table *table,
           !nir_src_is_const(instr->src[src].src))
          return false;
 
+      /* The conditions can start an analysis, so compare a repeated variable first. */
+      const bool seen = state->variables_seen & (1 << var->variable);
+      if (seen && (state->variables[var->variable].src.src.ssa != instr->src[src].src.ssa ||
+                   state->variables[var->variable].num_components != num_components ||
+                   memcmp(state->variables[var->variable].src.swizzle, new_swizzle, num_components)))
+         return false;
+
       if (var->cond_index != -1 && !table->variable_cond[var->cond_index](state->state, instr,
                                                                           src, num_components, new_swizzle))
          return false;
 
-      if (state->variables_seen & (1 << var->variable)) {
-         if (state->variables[var->variable].src.src.ssa != instr->src[src].src.ssa ||
-             state->variables[var->variable].num_components != num_components)
-            return false;
-
-         return !memcmp(state->variables[var->variable].src.swizzle, new_swizzle, num_components);
+      if (seen) {
+         return true;
       } else {
          state->variables_seen |= (1 << var->variable);
          nir_match_variable *dst = &state->variables[var->variable];
@@ -361,11 +366,11 @@ match_expression(const nir_algebraic_table *table, const nir_search_expression *
     * up its direction for the current search operation.  We'll use that value
     * to possibly flip the sources for the match.
     */
-   unsigned comm_op_flip =
-      (expr->comm_expr_idx >= 0 &&
-       expr->comm_expr_idx < NIR_SEARCH_MAX_COMM_OPS)
-         ? ((state->comm_op_direction >> expr->comm_expr_idx) & 1)
-         : 0;
+   unsigned comm_op_flip = 0;
+   if (expr->comm_expr_idx >= 0 && expr->comm_expr_idx < NIR_SEARCH_MAX_COMM_OPS) {
+      comm_op_flip = (state->comm_op_direction >> expr->comm_expr_idx) & 1;
+      state->comm_op_used |= 1 << expr->comm_expr_idx;
+   }
 
    bool matched = true;
    for (unsigned i = 0; i < nir_op_infos[instr->op].num_inputs; i++) {
@@ -665,7 +670,11 @@ nir_replace_instr(nir_builder *build, nir_alu_instr *instr,
       /* The bitfield of directions is just the current iteration.  Hooray for
        * binary.
        */
+      if (comb && !((comb ^ state.comm_op_direction) & state.comm_op_used))
+         continue; /* The last attempt failed before it got to a direction that is different now. */
+
       state.comm_op_direction = comb;
+      state.comm_op_used = 0;
       state.fp_math_ctrl = nir_fp_fast_math;
       state.variables_seen = 0;
 
@@ -880,9 +889,13 @@ nir_algebraic_impl(nir_function_impl *impl,
    nir_instr_worklist_init(&worklist);
 
    /* Walk top-to-bottom setting up the automaton state. */
+   struct util_dynarray alu_instrs = UTIL_DYNARRAY_INIT;
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
          nir_algebraic_automaton(instr, &states, table->pass_op_table);
+         instr->pass_flags = 0;
+         if (instr->type == nir_instr_type_alu)
+            util_dynarray_append(&alu_instrs, instr);
       }
    }
 
@@ -890,13 +903,9 @@ nir_algebraic_impl(nir_function_impl *impl,
     * first.  This will encourage us to match the biggest source patterns when
     * possible.
     */
-   nir_foreach_block_reverse(block, impl) {
-      nir_foreach_instr_reverse(instr, block) {
-         instr->pass_flags = 0;
-         if (instr->type == nir_instr_type_alu)
-            nir_instr_worklist_push_tail(&worklist, instr);
-      }
-   }
+   util_dynarray_foreach_reverse(&alu_instrs, nir_instr *, instr)
+      nir_instr_worklist_push_tail(&worklist, *instr);
+   util_dynarray_fini(&alu_instrs);
 
    struct exec_list dead_instrs;
    exec_list_make_empty(&dead_instrs);

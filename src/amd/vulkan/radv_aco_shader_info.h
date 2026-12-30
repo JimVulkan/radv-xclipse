@@ -48,6 +48,7 @@ radv_aco_convert_shader_info(struct aco_shader_info *aco_info, const struct radv
                      radv->next_stage == MESA_SHADER_GEOMETRY && compiler_info->ac->gfx_level >= GFX11;
 
    ASSIGN_FIELD(wave_size);
+   ASSIGN_FIELD(max_waves);
    ASSIGN_FIELD(workgroup_size);
    ASSIGN_FIELD(ps.has_epilog);
    ASSIGN_FIELD(merged_shader_compiled_separately);

@@ -486,6 +486,11 @@ ac_nir_fixup_mem_access_gfx6(nir_shader *shader,
 bool
 ac_nir_lower_mem_access_bit_sizes(nir_shader *shader, enum amd_gfx_level gfx_level, bool use_llvm);
 
+/* Same, with the largest LDS load in bytes (ac_nir_lower_mem_access_bit_sizes uses 8). */
+bool
+ac_nir_lower_mem_access_bit_sizes_lds(nir_shader *shader, enum amd_gfx_level gfx_level, bool use_llvm,
+                                      unsigned max_lds_load_bytes);
+
 bool
 ac_nir_optimize_uniform_atomics(nir_shader *nir);
 

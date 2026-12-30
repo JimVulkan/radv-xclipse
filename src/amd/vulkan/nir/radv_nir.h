@@ -27,7 +27,10 @@ struct radv_debug_nir;
 struct radv_compiler_info;
 struct vk_sampler_state_array;
 
+unsigned radv_nir_scattered_reads_waves(nir_shader *shader, unsigned max_waves, bool fixed_patterns);
 bool radv_nir_lower_xclipse_filter(nir_shader *shader, const struct radv_compiler_info *compiler_info);
+bool radv_nir_opt_xclipse_runtime_unroll(nir_shader *shader, unsigned max_k, unsigned max_cost,
+                                         bool skip_strided_streams);
 
 bool radv_nir_lower_descriptors(nir_shader *shader, const struct radv_compiler_info *compiler_info,
                                 const struct radv_shader_stage *stage);

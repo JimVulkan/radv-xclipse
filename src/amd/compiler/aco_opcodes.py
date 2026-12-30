@@ -1676,8 +1676,8 @@ DS = {
    ("ds_pk_add_bf16",          op(gfx12=0x9b)),
    ("ds_pk_add_rtn_bf16",      op(gfx12=0xab)),
    ("ds_bvh_stack_push4_pop1_rtn_b32", op(gfx11=0xad, gfx12=0xe0)), #ds_bvh_stack_rtn in GFX11
-   ("ds_bvh_stack_push8_pop1_rtn_b32", op(gfx12=0xe1)),
-   ("ds_bvh_stack_push8_pop2_rtn_b64", op(gfx12=0xe2)),
+   ("ds_bvh_stack_push8_pop1_rtn_b32", op(gfx11=0xe1)), # gfx11: RT IP 3.0 (Xclipse 950) only
+   ("ds_bvh_stack_push8_pop2_rtn_b64", op(gfx11=0xe2)), # gfx11: RT IP 3.0 (Xclipse 950) only
 }
 for (name, num) in DS:
     insn(name, num, Format.DS, InstrClass.DS)
@@ -1913,8 +1913,8 @@ MIMG = {
    ("image_gather4_c_lz_o",      op(0x5f, gfx11=0x37)),
    ("image_bvh_intersect_ray",   op(gfx10=0xe6, gfx11=0x19)),
    ("image_bvh64_intersect_ray", op(gfx10=0xe7, gfx11=0x1a)),
-   ("image_bvh_dual_intersect_ray", op(gfx12=0x80)),
-   ("image_bvh8_intersect_ray",  op(gfx12=0x81)),
+   ("image_bvh_dual_intersect_ray", op(gfx11=0x80)), # gfx11: RT IP 3.0 (Xclipse 950) only
+   ("image_bvh8_intersect_ray",  op(gfx11=0x81)), # gfx11: Xclipse 960 only
 }
 for (name, num) in MIMG:
    insn(name, num, Format.MIMG, InstrClass.VMem, is_atomic = "atomic" in name)

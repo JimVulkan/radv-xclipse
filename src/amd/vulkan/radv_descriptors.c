@@ -218,7 +218,12 @@ radv_WriteResourceDescriptorsEXT(VkDevice _device, uint32_t resourceCount,
             struct radv_image_view iview;
 
             radv_image_view_init(&iview, device, desc_info->pView,
-                                 &(struct radv_image_view_extra_create_info){.from_client = true});
+                                 &(struct radv_image_view_extra_create_info){
+                                    .from_client = true,
+                                    .descriptors = resource->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                      ? RADV_IMAGE_VIEW_STORAGE_DESCRIPTOR
+                                                      : RADV_IMAGE_VIEW_SAMPLED_DESCRIPTOR,
+                                 });
 
             const VkDescriptorImageInfo desc_image_info = {
                .imageView = radv_image_view_to_handle(&iview),

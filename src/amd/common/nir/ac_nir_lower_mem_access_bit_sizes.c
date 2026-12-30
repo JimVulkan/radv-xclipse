@@ -15,6 +15,7 @@ typedef struct {
    enum amd_gfx_level gfx_level;
    bool use_llvm;
    bool had_terminate;
+   unsigned max_lds_load_bytes;
 } mem_access_cb_data;
 
 typedef struct {
@@ -276,8 +277,9 @@ lower_mem_access_cb(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size, ui
    nir_mem_access_size_align res;
 
    if (intrin == nir_intrinsic_load_shared || intrin == nir_intrinsic_store_shared) {
-      /* Don't use >64-bit LDS loads for performance reasons. */
-      unsigned max_bytes = intrin == nir_intrinsic_store_shared && cb_data->gfx_level >= GFX7 ? 16 : 8;
+      /* Don't use >64-bit LDS loads for performance reasons (desktop parts); the Xclipse 920 is
+       * faster with 128-bit ones, see radv_physical_device::xclipse_lds128. */
+      unsigned max_bytes = intrin == nir_intrinsic_store_shared && cb_data->gfx_level >= GFX7 ? 16 : cb_data->max_lds_load_bytes;
       bytes = MIN3(bytes, combined_align, max_bytes);
       bytes = bytes == 12 ? bytes : round_down_to_power_of_2(bytes);
 
@@ -411,9 +413,17 @@ lower_mem_access_cb(nir_intrinsic_op intrin, uint8_t bytes, uint8_t bit_size, ui
 bool
 ac_nir_lower_mem_access_bit_sizes(nir_shader *shader, enum amd_gfx_level gfx_level, bool use_llvm)
 {
+   return ac_nir_lower_mem_access_bit_sizes_lds(shader, gfx_level, use_llvm, 8);
+}
+
+bool
+ac_nir_lower_mem_access_bit_sizes_lds(nir_shader *shader, enum amd_gfx_level gfx_level, bool use_llvm,
+                                      unsigned max_lds_load_bytes)
+{
    mem_access_cb_data cb_data = {
       .gfx_level = gfx_level,
       .use_llvm = use_llvm,
+      .max_lds_load_bytes = max_lds_load_bytes,
    };
    nir_lower_mem_access_bit_sizes_options lower_mem_access_options = {
       .callback = &lower_mem_access_cb,

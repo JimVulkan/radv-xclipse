@@ -188,10 +188,11 @@ lower_intrinsic_to_arg(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
       if (b->shader->info.stage == MESA_SHADER_MESH &&
           s->args->args[s->args->num_work_groups.arg_index].size == 2) {
          /* Xclipse: the grid arrives through DRAW_INDIRECT's two user data words,
-          * x | y << 16 and z. */
+          * x | y << 16 and z | task ring entry << 16. */
          nir_def *g = ac_nir_load_arg(b, s->args, s->args->num_work_groups);
          nir_def *xy = nir_channel(b, g, 0);
-         replacement = nir_vec3(b, nir_iand_imm(b, xy, 0xffff), nir_ushr_imm(b, xy, 16), nir_channel(b, g, 1));
+         replacement = nir_vec3(b, nir_iand_imm(b, xy, 0xffff), nir_ushr_imm(b, xy, 16),
+                                nir_iand_imm(b, nir_channel(b, g, 1), 0xffff));
       } else if (s->options->load_grid_size_from_user_sgpr) {
          replacement = ac_nir_load_arg(b, s->args, s->args->num_work_groups);
       } else {
@@ -537,7 +538,13 @@ lower_intrinsic_to_arg(nir_builder *b, nir_intrinsic_instr *intrin, void *state)
       replacement = nir_mbcnt_amd(b, nir_imm_intN_t(b, ~0ull, s->options->wave_size), nir_imm_int(b, 0));
       break;
    case nir_intrinsic_load_task_ring_entry_amd:
-      replacement = ac_nir_load_arg(b, s->args, s->args->task_ring_entry);
+      if (b->shader->info.stage == MESA_SHADER_MESH && s->args->num_work_groups.used &&
+          s->args->args[s->args->num_work_groups.arg_index].size == 2) {
+         /* Xclipse: the task shader put the ring entry in the high half of the z word. */
+         replacement = nir_ushr_imm(b, nir_channel(b, ac_nir_load_arg(b, s->args, s->args->num_work_groups), 1), 16);
+      } else {
+         replacement = ac_nir_load_arg(b, s->args, s->args->task_ring_entry);
+      }
       break;
    case nir_intrinsic_load_ring_mesh_scratch_offset_amd: {
       /* gs_tg_info[0:11] is ordered_wave_id. Multiply by the ring entry size. */

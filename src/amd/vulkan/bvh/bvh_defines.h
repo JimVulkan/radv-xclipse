@@ -38,6 +38,10 @@
 #define RADV_BUILD_FLAG_BATCH_COMPRESS_TRIANGLES       (1 << (VK_BUILD_FLAG_COUNT + 6))
 #define RADV_BUILD_FLAG_BATCH_COMPRESS_TRIANGLES_RETRY (1 << (VK_BUILD_FLAG_COUNT + 7))
 #define RADV_BUILD_FLAG_USE_BOX16                      (1 << (VK_BUILD_FLAG_COUNT + 8))
+/* High precision box nodes of RT IP 3.0 instead of box32 nodes (Xclipse 950), see radv_use_bvh_hp64() */
+#define RADV_BUILD_FLAG_HP64                           (1 << (VK_BUILD_FLAG_COUNT + 9))
+/* Together with RADV_BUILD_FLAG_HP64: box nodes with 8 children, see radv_bvh_node_hp64_wide (Xclipse 960) */
+#define RADV_BUILD_FLAG_HP64_WIDE                      (1 << (VK_BUILD_FLAG_COUNT + 10))
 
 #ifdef VULKAN
 #define VK_UUID_SIZE 16
@@ -121,6 +125,41 @@ struct radv_bvh_box32_node {
    uint32_t flags;
    uint32_t reserved[3];
 };
+
+/* RT IP 3.0 box node with 4 children, encoded/decoded by bvh_hp64.h:
+ *
+ *    bits 0-28    offset of the first child / 64. The other children follow without gaps.
+ *    bits 29-40   node types of the children, 3 bits each. Unused children have type 2.
+ *    bits 41-55   VK_BVH_BOX_FLAG_* of the children, every 4 bits
+ *    bits 56-79   exponents of the X, Y and Z coordinates, with the bias of a 32-bit float
+ *    bits 80-511  min.xyz, max.xyz of each child: 17 bits and a sign (bit 17), in units of 2^(exponent - 16)
+ */
+struct radv_bvh_hp64_node {
+   uint32_t dwords[16];
+};
+
+/* RT IP 3.0 instance node. The hardware reads the first 64 bytes, transforms the ray and tests the mask. */
+struct radv_hp64_instance_node {
+   mat3x4 wto_matrix;
+   uint64_t bvh_ptr; /* pre-shifted/masked to serve as node base, with RADV_BLAS_POINTER_* */
+   uint32_t root_node;
+   /* lower 24 bits are the sbt offset, upper 8 bits are the visibility mask */
+   uint32_t sbt_offset_and_mask;
+
+   uint32_t instance_id;
+   uint32_t custom_instance;
+   uint32_t bvh_offset;
+   uint32_t reserved;
+
+   /* Object to world matrix transposed from the initial transform. */
+   mat3x4 otw_matrix;
+};
+
+/* Only with RADV_BUILD_FLAG_HP64, where box16 nodes don't exist */
+#define radv_bvh_node_hp64 radv_bvh_node_box16
+/* Box node with 8 children, only with RADV_BUILD_FLAG_HP64_WIDE: two radv_bvh_hp64_node in a row, each one with its own
+ * exponents and its own offset of the first child. The second one can be without children. */
+#define radv_bvh_node_hp64_wide 3
 
 #define RADV_BVH_ROOT_NODE    radv_bvh_node_box32
 #define RADV_BVH_INVALID_NODE 0xffffffffu
@@ -247,6 +286,8 @@ TYPE(radv_bvh_aabb_node, 4);
 TYPE(radv_bvh_instance_node, 8);
 TYPE(radv_bvh_box16_node, 4);
 TYPE(radv_bvh_box32_node, 4);
+TYPE(radv_bvh_hp64_node, 4);
+TYPE(radv_hp64_instance_node, 8);
 TYPE(radv_gfx12_box_node, 4);
 TYPE(radv_gfx12_instance_node, 8);
 TYPE(radv_gfx12_instance_node_user_data, 4);
@@ -258,7 +299,7 @@ TYPE(radv_triangle_encode_task, 4);
 #define RADV_COPY_MODE_SERIALIZE   1
 #define RADV_COPY_MODE_DESERIALIZE 2
 
-#define RADV_COPY_ADDRS_BUILD_FLAGS (RADV_BUILD_FLAG_BVH8)
+#define RADV_COPY_ADDRS_BUILD_FLAGS (RADV_BUILD_FLAG_BVH8 | RADV_BUILD_FLAG_HP64)
 
 struct copy_args {
    VOID_REF src_addr;
@@ -267,13 +308,16 @@ struct copy_args {
 };
 
 #define RADV_ENCODE_BUILD_FLAGS                                                                                        \
-   (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_HAS_QUADS | RADV_BUILD_FLAG_USE_BOX16 | RADV_BUILD_FLAG_NO_INFS)
+   (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_HAS_QUADS | RADV_BUILD_FLAG_USE_BOX16 |                         \
+    RADV_BUILD_FLAG_NO_INFS | RADV_BUILD_FLAG_HP64 | RADV_BUILD_FLAG_HP64_WIDE |                                        \
+    RADV_BUILD_FLAG_WRITE_LEAF_NODE_OFFSETS)
 
 struct encode_args {
    VOID_REF intermediate_bvh;
    VOID_REF output_bvh;
    REF(vk_ir_header) header;
    uint32_t output_bvh_offset;
+   uint32_t leaf_node_offsets_offset;
    uint32_t leaf_node_count;
    uint32_t geometry_type;
 };
@@ -314,12 +358,15 @@ struct header_args {
    uint32_t type;
 };
 
-#define RADV_UPDATE_BUILD_FLAGS (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | RADV_BUILD_FLAG_UPDATE_IN_PLACE)
+#define RADV_UPDATE_BUILD_FLAGS                                                                                        \
+   (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | RADV_BUILD_FLAG_UPDATE_IN_PLACE | RADV_BUILD_FLAG_HP64 |                      \
+    RADV_BUILD_FLAG_HP64_WIDE)
 
 struct update_args {
    REF(radv_accel_struct_header) src;
    REF(radv_accel_struct_header) dst;
    REF(uint32_t) internal_ready_count;
+   REF(vk_aabb) bounds; /* RADV_BUILD_FLAG_HP64 only, indexed with the offset of the node / 64 */
    uint32_t leaf_node_count;
 
    vk_bvh_geometry_data geom_data;

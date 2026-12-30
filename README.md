@@ -147,11 +147,10 @@ and everything newer. The packaged `README.txt` covers installing and running it
 | Xclipse 940 | MAGELLAN CARL | Galaxy S24 series (Exynos 2400) | yes |
 | Xclipse 540 | ARIEL | Galaxy A56, Galaxy Tab S10 FE | no hardware |
 | Xclipse 550 | TRITON | Galaxy A57 | no hardware |
-| Xclipse 950 | GALILEO | Galaxy Z Flip7 | broken: exposed, but tracing rays hangs the GPU |
-| Xclipse 960 | JUNO | Galaxy S26 series | broken: exposed, but it hangs the GPU and can crash the phone |
+| Xclipse 950 | GALILEO | Galaxy Z Flip7, Galaxy S26 FE | yes |
+| Xclipse 960 | JUNO | Galaxy S26 series | yes |
 
-Other Xclipse models are not compatible for now. On the 950 and 960, avoid ray tracing settings in
-games until a later release fixes them.
+Other Xclipse models are not compatible for now.
 
 ## Runtime switches
 
@@ -164,7 +163,7 @@ glibc build reads only the environment variables, and `RADV_XCLIPSE_LOG` prints 
 | `debug.radv_xclipse_perf` | `RADV_XCLIPSE_PERF` | `1` logs whether the GPU or the app's CPU limits frame time |
 | `debug.radv_xclipse_no_bc_emu` | `RADV_XCLIPSE_NO_BC_EMU` | `1` hides BC4-BC7 (no GPU decode at upload) |
 | `debug.radv_xclipse_uf` | `RADV_XCLIPSE_UF` | `1` restores the user fence on graphics submits |
-| `debug.radv_xclipse_mtype` | `RADV_XCLIPSE_MTYPE` | VA map MTYPE: `0` default, `3` upstream |
+| `debug.radv_xclipse_mtype` | `RADV_XCLIPSE_MTYPE` | forces one GPU cache type (MTYPE) for all memory: `0` none, `3` cached as upstream does; by default the driver picks what each buffer needs |
 | `debug.radv_xclipse_pal_heaps` | `RADV_XCLIPSE_PAL_HEAPS` | `0` restores the single memory heap |
 | `debug.radv_xclipse_dcc` | `RADV_XCLIPSE_DCC` | `0` turns off render target compression (DCC) |
 | `debug.radv_xclipse_dcc_small` | `RADV_XCLIPSE_DCC_SMALL` | `0` turns off DCC for render targets of 512x512 and smaller only |
@@ -182,6 +181,13 @@ glibc build reads only the environment variables, and `RADV_XCLIPSE_LOG` prints 
 | `debug.radv_xclipse_pbb` | `RADV_XCLIPSE_PBB` | `0` bins draws with upstream's settings instead of the vendor driver's (used by default on the Xclipse 920; `1` also turns them on for the 530) |
 | `debug.radv_xclipse_tfq` | `RADV_XCLIPSE_TFQ` | `0` turns off the vendor driver's texture filtering optimisations (on by default: the same samples as the vendor driver, and faster mipmapped and anisotropic texturing) for exact filtering |
 | `debug.radv_xclipse_mesh` | `RADV_XCLIPSE_MESH` | `0` hides `VK_EXT_mesh_shader` |
+| `debug.radv_xclipse_antilag` | `RADV_XCLIPSE_ANTILAG` | `1` holds each frame's CPU work back until the GPU is nearly ready for it: about a third less input delay in games limited by the GPU |
+| `debug.radv_xclipse_fg` | `RADV_XCLIPSE_FG` | Xclipse 920 and Android only: `1` has the phone's NPU generate a frame between every two frames of the game (experimental); the neural network is compiled for the NPU of the Exynos 2200, so it does nothing on other chips. Emulators can do this themselves with `src/amd/vulkan/xclipse_fg/xclipse_frame_generation.h` |
+| `debug.radv_xclipse_fg_target` | `RADV_XCLIPSE_FG_TARGET` | generates frames only while the game runs below this many frames per second |
+| `debug.radv_xclipse_filter3d` | `RADV_XCLIPSE_FILTER3D` | `0` stops filtering 3D textures in the shader for formats the GPU can only sample unfiltered |
+| `debug.radv_xclipse_filter16` | `RADV_XCLIPSE_FILTER16` | `1` filters 16-bit normalized 2D textures in the shader, which the GPU can only sample unfiltered (experimental, makes shaders slower) |
+| | `RADV_XCLIPSE_SWAP_DIR` | a folder on internal storage: memory that a D3D12 game marks as unused (vkd3d-proton) is moved to a file there (experimental) |
+| | `RADV_XCLIPSE_MEMSTAT` | a file to write a list of the driver's GPU memory to, by what it is used for |
 | `debug.radv_xclipse_dbflush` | `RADV_XCLIPSE_DBFLUSH` | `0` flushes the depth caches the upstream way again instead of the vendor driver's way |
 | `debug.radv_xclipse_llc` | `RADV_XCLIPSE_LLC` | Xclipse 960 only: `1` restates the vendor driver's GPU cache policy on every submit |
 | `debug.mesa.radv.perftest` | `RADV_PERFTEST` | `nggc` turns NGG culling back on (off by default on Xclipse: slower with many draws) |

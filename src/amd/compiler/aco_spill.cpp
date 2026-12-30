@@ -75,7 +75,7 @@ struct spill_ctx {
    std::vector<loop_info> loop;
 
    std::vector<use_info> ssa_infos;
-   std::vector<std::pair<RegClass, std::unordered_set<uint32_t>>> interferences;
+   std::vector<std::pair<RegClass, IDSet>> interferences;
    std::vector<std::vector<uint32_t>> affinities;
    std::vector<bool> is_reloaded;
    aco::unordered_map<Temp, remat_info> remat;
@@ -161,7 +161,7 @@ struct spill_ctx {
 
    uint32_t allocate_spill_id(RegClass rc)
    {
-      interferences.emplace_back(rc, std::unordered_set<uint32_t>());
+      interferences.emplace_back(rc, IDSet(memory));
       is_reloaded.push_back(false);
       return next_spill_id++;
    }
@@ -1191,7 +1191,9 @@ spill_block(spill_ctx& ctx, unsigned block_idx)
       return;
 
    /* Add the new renames to each block */
+   std::vector<bool> is_renamed(ctx.program->peekAllocationId());
    for (std::pair<Temp, Temp> rename : renames) {
+      is_renamed[rename.first.id()] = true;
       /* If there is already a rename, don't overwrite it. */
       for (unsigned idx = loop_header_idx; idx <= block_idx; idx++)
          ctx.renames[idx].insert(rename);
@@ -1207,12 +1209,8 @@ spill_block(spill_ctx& ctx, unsigned block_idx)
             continue;
 
          for (Operand& op : instr->operands) {
-            if (!op.isTemp())
-               continue;
-
-            auto rename = renames.find(op.getTemp());
-            if (rename != renames.end())
-               op.setTemp(rename->second);
+            if (op.isTemp() && is_renamed[op.tempId()])
+               op.setTemp(renames.find(op.getTemp())->second);
          }
       }
    }

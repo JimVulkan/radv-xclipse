@@ -2212,6 +2212,24 @@ intrinsic("bvh64_intersect_ray_amd", [4, 2, 1, 3, 3, 3], 4, flags=[CAN_ELIMINATE
 #
 intrinsic("bvh8_intersect_ray_amd", [4, 2, 1, 1, 3, 3, 1], 16, flags=[CAN_ELIMINATE, CAN_REORDER])
 
+# RT IP 3.0: like bvh8_intersect_ray_amd, but with the IDs of two nodes with up to four children. The
+# second one can't be an instance, and either can be -1.
+#
+# dst:
+# | component | box node    | instance node        | triangle node     |
+# |-----------|-------------|----------------------|-------------------|
+# | 0, 4      | child_id[0] |                      | t * det           |
+# | 1, 5      | child_id[1] |                      | det               |
+# | 2, 6      | child_id[2] | blas_addr_lo (2)     | i * det           |
+# | 3, 7      | child_id[3] | blas_addr_hi (3)     | j * det           |
+# | 6         |             | user_data            |                   |
+# | 7         |             | next_node_id         |                   |
+# | [10,12]   |             | object_ray_origin    |                   |
+# | [13,15]   |             | object_ray_direction |                   |
+#
+# The sign of i is set for nodes that aren't triangles, the sign of j for triangles that aren't opaque.
+intrinsic("bvh_dual_intersect_ray_amd", [4, 2, 1, 1, 3, 3, 2], 16, flags=[CAN_ELIMINATE, CAN_REORDER])
+
 # operands:
 # 1. stack address
 # 2. previous node pointer
@@ -2220,6 +2238,9 @@ intrinsic("bvh8_intersect_ray_amd", [4, 2, 1, 1, 3, 3, 1], 16, flags=[CAN_ELIMIN
 # component 0: next stack address
 # component 1: next node pointer
 intrinsic("bvh_stack_rtn_amd", [1, 1, 0], 2, indices=[STACK_SIZE])
+
+# Same with 8 node pointers, returns two of them (components 1 and 2). An instance is only returned alone.
+intrinsic("bvh_stack_push8_pop2_rtn_amd", [1, 1, 8], 3, indices=[STACK_SIZE])
 
 # Return of a callable in raytracing pipelines
 intrinsic("rt_return_amd")

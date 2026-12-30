@@ -64,9 +64,34 @@ emit_udiv(nir_builder *bld, nir_def *numer, nir_def *denom, bool modulo)
    }
 }
 
+/* Long division with two digits estimated in fp32. The reciprocal is a few ulp too small, which
+ * covers every rounding error on the way (up to 5 units of 2^-24, any rounding mode), so no digit
+ * is too large. The first one leaves less than 2^11 of the quotient, the second one less than 2.
+ */
+static nir_def *
+emit_udiv_fp32(nir_builder *bld, nir_def *numer, nir_def *denom, bool modulo)
+{
+   nir_def *rcp = nir_iadd_imm(bld, nir_frcp(bld, nir_u2f32(bld, denom)), -6);
+
+   nir_def *quotient = nir_f2u32(bld, nir_fmul(bld, nir_u2f32(bld, numer), rcp));
+   nir_def *remainder = nir_isub(bld, numer, nir_imul(bld, quotient, denom));
+
+   /* The mask tells the backend that this is a 16-bit factor. */
+   nir_def *digit = nir_f2u32(bld, nir_fmul(bld, nir_u2f32(bld, remainder), rcp));
+   remainder = nir_isub(bld, remainder, nir_imul(bld, nir_iand_imm(bld, digit, 0xffff), denom));
+
+   nir_def *remainder_ge_den = nir_uge(bld, remainder, denom);
+   if (modulo)
+      return nir_bcsel(bld, remainder_ge_den, nir_isub(bld, remainder, denom), remainder);
+
+   quotient = nir_iadd(bld, quotient, digit);
+   return nir_bcsel(bld, remainder_ge_den, nir_iadd_imm(bld, quotient, 1), quotient);
+}
+
 /* ported from LLVM's AMDGPUTargetLowering::LowerSDIVREM */
 static nir_def *
-emit_idiv(nir_builder *bld, nir_def *numer, nir_def *denom, nir_op op)
+emit_idiv(nir_builder *bld, nir_def *numer, nir_def *denom, nir_op op,
+          nir_def *(*emit_udiv)(nir_builder *, nir_def *, nir_def *, bool))
 {
    nir_def *lhs = nir_iabs(bld, numer);
    nir_def *rhs = nir_iabs(bld, denom);
@@ -146,10 +171,13 @@ lower_idiv(nir_builder *b, nir_instr *instr, void *_data)
 
    if (numer->bit_size < 32)
       return convert_instr_small(b, alu->op, numer, denom, options);
-   else if (alu->op == nir_op_udiv || alu->op == nir_op_umod)
-      return emit_udiv(b, numer, denom, alu->op == nir_op_umod);
+
+   nir_def *(*udiv)(nir_builder *, nir_def *, nir_def *, bool) =
+      options->fp32_digits ? emit_udiv_fp32 : emit_udiv;
+   if (alu->op == nir_op_udiv || alu->op == nir_op_umod)
+      return udiv(b, numer, denom, alu->op == nir_op_umod);
    else
-      return emit_idiv(b, numer, denom, alu->op);
+      return emit_idiv(b, numer, denom, alu->op, udiv);
 }
 
 static bool

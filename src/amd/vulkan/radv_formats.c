@@ -480,6 +480,40 @@ radv_xclipse_linear_compressed_features(const struct radv_physical_device *pdev,
                    VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT_EXT);
 }
 
+/* Xclipse samples depth, 16-bit UNORM/SNORM and 32-bit float channels with nearest filtering even when
+ * the sampler asks for linear (probe/gfx/texfx on the 920 and 960: the midpoint of two texels reads the
+ * second texel). The vendor driver advertises no linear filtering for exactly these 13 formats
+ * (probe/gfx/fmtfeat), so neither do we. Found in paulowesll/mesa 86f8dbcb99. The 10, 12 and 16-bit
+ * YCbCr formats store their planes in 16-bit UNORM and get the same (CTS ycbcr.conversion.*.linear_*). */
+static bool
+radv_xclipse_is_nearest_only(const struct radv_physical_device *pdev, VkFormat format)
+{
+   if (pdev->info.xclipse_model == AC_XCLIPSE_NONE || (ac_xclipse_kill() & AC_XCLIPSE_KILL_NEAREST))
+      return false;
+
+   if (vk_format_has_depth(format))
+      return true;
+
+   if (vk_format_get_plane_count(format) > 1)
+      format = vk_format_get_plane_format(format, 0);
+
+   const struct util_format_description *desc = vk_format_description(format);
+   if (desc->layout != UTIL_FORMAT_LAYOUT_PLAIN)
+      return false;
+
+   for (unsigned c = 0; c < desc->nr_channels; c++) {
+      const struct util_format_channel_description *chan = &desc->channel[c];
+      /* X6R10 and X4R12: the padding is a channel of its own. */
+      const unsigned padding = c && chan[-1].type == UTIL_FORMAT_TYPE_VOID ? chan[-1].size : 0;
+
+      if ((chan->size + padding == 16 && chan->normalized) ||
+          (chan->size == 32 && chan->type == UTIL_FORMAT_TYPE_FLOAT))
+         return true;
+   }
+
+   return false;
+}
+
 static void
 radv_physical_device_get_format_properties(struct radv_physical_device *pdev, VkFormat format,
                                            VkFormatProperties3 *out_properties)
@@ -558,6 +592,10 @@ radv_physical_device_get_format_properties(struct radv_physical_device *pdev, Vk
       if (multiplanar)
          tiling |= VK_FORMAT_FEATURE_2_DISJOINT_BIT;
 
+      if (radv_xclipse_is_nearest_only(pdev, format))
+         tiling &= ~(VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                     VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT);
+
       /* Xclipse 422 images are linear surfaces whatever their tiling, so both tilings get the same
        * features, host image copies included (one 32-bit element per 2x1 block to addrlib). */
       if (xclipse_422 && radv_host_image_copy_enabled(pdev))
@@ -625,10 +663,6 @@ radv_physical_device_get_format_properties(struct radv_physical_device *pdev, Vk
             tiled |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
                      VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_DEPTH_COMPARISON_BIT;
          }
-
-         /* Don't support blitting surfaces with depth/stencil. */
-         if (vk_format_has_depth(format) && vk_format_has_stencil(format))
-            tiled &= ~VK_FORMAT_FEATURE_2_BLIT_DST_BIT;
 
          if (radv_compute_queue_enabled(pdev)) {
             tiled |= VK_FORMAT_FEATURE_2_DEPTH_COPY_ON_COMPUTE_QUEUE_BIT_KHR |
@@ -765,23 +799,9 @@ radv_physical_device_get_format_properties(struct radv_physical_device *pdev, Vk
       linear |= VK_FORMAT_FEATURE_2_COPY_IMAGE_INDIRECT_DST_BIT_KHR;
    }
 
-   /* Xclipse samples depth, 16-bit UNORM/SNORM and 32-bit float channels with nearest filtering
-    * even when the sampler asks for linear (probe/gfx/texfx on the 920 and 960: the midpoint of
-    * two texels reads the second texel). The vendor driver advertises no linear filtering for
-    * exactly these 13 formats (probe/gfx/fmtfeat), so neither do we. Found in paulowesll/mesa
-    * 86f8dbcb99. */
-   if (pdev->info.xclipse_model != AC_XCLIPSE_NONE && desc->layout == UTIL_FORMAT_LAYOUT_PLAIN &&
-       !(ac_xclipse_kill() & AC_XCLIPSE_KILL_NEAREST)) {
-      bool nearest_only = vk_format_has_depth(format);
-      for (unsigned c = 0; c < desc->nr_channels; c++) {
-         if ((desc->channel[c].size == 16 && desc->channel[c].normalized) ||
-             (desc->channel[c].size == 32 && desc->channel[c].type == UTIL_FORMAT_TYPE_FLOAT))
-            nearest_only = true;
-      }
-      if (nearest_only) {
-         tiled &= ~VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-         linear &= ~VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
-      }
+   if (radv_xclipse_is_nearest_only(pdev, format)) {
+      tiled &= ~VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+      linear &= ~VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
    }
 
    /* The Xclipse 920 texture unit only decodes BC1-BC3. BC4-BC7 are emulated (decoded into a hidden

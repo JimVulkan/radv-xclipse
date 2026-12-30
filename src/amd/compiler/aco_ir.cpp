@@ -92,6 +92,9 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
    program->dev.has_16bank_lds = options->compiler_info->has_lds_bank_count_16;
 
    program->dev.max_waves_per_simd = options->compiler_info->max_waves_per_simd;
+   if (info->max_waves)
+      program->dev.max_waves_per_simd =
+         std::min<uint16_t>(program->dev.max_waves_per_simd, info->max_waves);
    program->dev.simd_per_cu = options->compiler_info->num_simd_per_compute_unit;
    program->dev.physical_sgprs = options->compiler_info->num_physical_sgprs_per_simd;
    program->dev.sgpr_alloc_granule = options->compiler_info->sgpr_alloc_granularity;
@@ -117,7 +120,8 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
       program->dev.vgpr_limit = util_round_down_npot(vgpr_limit, program->dev.vgpr_alloc_granule);
    }
 
-   program->dev.scratch_alloc_granule = program->gfx_level >= GFX11 ? 256 : 1024;
+   program->dev.scratch_alloc_granule = options->compiler_info->scratch_wavesize_granularity;
+   program->dev.scratch_needs_address = options->scratch_needs_address;
 
    /* XNACK replay can be used for demand paging and page migration.
     * This is only relevant to GPGPU programming with unified shared memory.
@@ -141,6 +145,7 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
    program->dev.no_permlane64 = options->no_permlane64;
    program->dev.ldsdir_valu_drain = options->ldsdir_valu_drain;
    program->dev.vcmpx_exec_war = options->vcmpx_exec_war;
+   program->dev.dpp_fi_valu_drain = options->dpp_fi_valu_drain;
 
    if (program->gfx_level >= GFX12) {
       program->dev.scratch_global_offset_min = -8388608;
@@ -682,7 +687,7 @@ can_use_opsel(amd_gfx_level gfx_level, aco_opcode op, int idx)
 }
 
 bool
-can_write_m0(const aco_ptr<Instruction>& instr)
+can_write_m0(const Instruction* instr)
 {
    if (instr->isSALU())
       return true;
@@ -1734,7 +1739,8 @@ get_tied_defs(Instruction* instr)
    } else if (instr->isMIMG() && instr->definitions.size() == 1 &&
               !instr->operands[2].isUndefined()) {
       ops.push_back(2);
-   } else if (instr->opcode == aco_opcode::image_bvh8_intersect_ray) {
+   } else if (instr->opcode == aco_opcode::image_bvh8_intersect_ray ||
+              instr->opcode == aco_opcode::image_bvh_dual_intersect_ray) {
       /* VADDR starts at 3. */
       ops.push_back(3 + 4);
       ops.push_back(3 + 7);

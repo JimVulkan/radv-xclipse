@@ -120,6 +120,9 @@ struct ac_compiler_info {
    uint32_t max_vgpr_alloc;
    uint32_t wave64_vgpr_alloc_granularity;
    uint32_t wave64_vgpr_encode_granularity;
+   /* Unit of WAVESIZE in the scratch ring registers, in bytes. Shaders have to round their scratch
+    * size up to it: the registers cannot hold a remainder. */
+   uint32_t scratch_wavesize_granularity;
 
    uint32_t lds_size_per_workgroup;
 
@@ -259,6 +262,8 @@ enum ac_xclipse_model {
    AC_XCLIPSE_MODEL_COUNT,
 };
 
+#define AC_XCLIPSE_ZPP_SHORT_PS 160
+
 /* Everything that differs between Xclipse chips, one row per chip (ac_xclipse_chips[] in
  * ac_gpu_info.c, indexed by enum ac_xclipse_model). Code asks for its own chip's row instead of
  * comparing models, so a setting made for one chip cannot reach another. */
@@ -275,6 +280,11 @@ struct ac_xclipse_pbb {
    unsigned bin_size_y;        /* bin height when it differs from bin_size; 0 = square */
    unsigned zpp_max;           /* ZPP on for direct, non-instanced draws of at most this many
                                 * vertices (RADV_XCLIPSE_ZPP); 0 = ZPP off */
+   uint32_t cntl_1_big_ps;     /* PA_SC_BINNER_CNTL_1 for draws with a long pixel shader
+                                * (RADV_XCLIPSE_PBB_PS); 0 = cntl_1 for every draw */
+   /* The same limit for pixel shaders of at most AC_XCLIPSE_ZPP_SHORT_PS bytes, which have nothing to win
+    * from the pre-pass on a mesh; 0 = zpp_max for all. */
+   uint32_t zpp_max_short_ps;
 };
 
 struct ac_xclipse_chip {
@@ -607,6 +617,7 @@ unsigned ac_xclipse_spi11(const struct radeon_info *info);
 int ac_xclipse_gs_cu_en(void);
 unsigned ac_xclipse_texture_filter_opt(void);
 bool ac_xclipse_filter3d(void);
+bool ac_xclipse_filter16(void);
 /* debug.radv_xclipse_kill: bisect mask that switches off Xclipse codegen/texture deviations. */
 #define AC_XCLIPSE_KILL_MINLOD     0x2
 #define AC_XCLIPSE_KILL_GATHER_OFF 0x4
@@ -657,6 +668,11 @@ struct ac_task_info {
  * 4 DWORDs per entry.
  */
 #define AC_TASK_DRAW_ENTRY_BYTES 16
+/* Xclipse task emulation: flags in the task shader's ring entry argument, see
+ * task_guard_ring_overflow. Without a flag, the argument is the ring entry of workgroup 0. */
+#define AC_TASK_RING_ENTRY_GPU_ROTATED (1u << 31) /* bits 0-15: the first free ring entry */
+#define AC_TASK_RING_ENTRY_PASS        (1u << 30) /* bits 0-15: the pass */
+#define AC_TASK_RING_ENTRY_MASK        0x3fffffffu
 
 /* Size of the task control buffer. 9 DWORDs. */
 #define AC_TASK_CTRLBUF_BYTES 36

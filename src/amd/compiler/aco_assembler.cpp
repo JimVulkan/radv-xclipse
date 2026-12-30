@@ -786,7 +786,7 @@ emit_mimg_instruction(asm_context& ctx, std::vector<uint32_t>& out, const Instru
 
    encoding = reg(ctx, instr->operands[3], 8); /* VADDR */
    if (!instr->definitions.empty()) {
-      encoding |= reg(ctx, instr->definitions[0], 8) << 8; /* VDATA */
+      encoding |= reg(ctx, instr->definitions.back(), 8) << 8; /* VDATA */
    } else if (!instr->operands[2].isUndefined()) {
       encoding |= reg(ctx, instr->operands[2], 8) << 8; /* VDATA */
    }

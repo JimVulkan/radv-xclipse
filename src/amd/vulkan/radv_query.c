@@ -361,6 +361,13 @@ radv_begin_occlusion_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va, VkQu
       }
    }
 
+   if (cmd_buffer->state.occlusion_dump_busy) {
+      cmd_buffer->state.occlusion_dump_busy = false;
+      cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_BOTTOM_OF_PIPE;
+      radv_emit_cache_flush(cmd_buffer, false);
+      radeon_check_space(device->ws, cs->b, 11);
+   }
+
    radv_emit_event_write(&pdev->info, cmd_buffer->cs, RADV_EVENT_WRITE_OCCLUSION_QUERY, va);
 }
 
@@ -370,6 +377,17 @@ radv_end_occlusion_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va)
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
+
+   /* Xclipse 950: a counter dump that catches pixel shaders at work can leave its result unwritten
+    * for good, and so can one that follows another dump while the depth block is still busy. Idle
+    * the pixel shaders here, and let the next query begin at the bottom of the pipe. */
+   if (pdev->info.xclipse_model == AC_XCLIPSE_950) {
+      const struct radv_rendering_state *render = &cmd_buffer->state.render;
+
+      cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_PS;
+      radv_emit_cache_flush(cmd_buffer, false);
+      cmd_buffer->state.occlusion_dump_busy = render->active && render->ds_att.iview;
+   }
 
    radeon_check_space(device->ws, cs->b, 14);
 
@@ -937,7 +955,7 @@ radv_begin_tfb_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va, uint32_t i
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
-   if (pdev->info.gfx_level >= GFX11) {
+   if (radv_use_gfx11_streamout(pdev)) {
       /* generated prim counter */
       gfx10_copy_shader_query_gfx(cmd_buffer, false, RADV_SHADER_QUERY_PRIM_GEN_OFFSET(index), va);
       ac_emit_cp_write_data_imm(cs->b, V_371_MICRO_ENGINE, va + 4, 0x80000000);
@@ -966,7 +984,7 @@ radv_end_tfb_query(struct radv_cmd_buffer *cmd_buffer, uint64_t va, uint32_t ind
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
-   if (pdev->info.gfx_level >= GFX11) {
+   if (radv_use_gfx11_streamout(pdev)) {
       /* generated prim counter */
       gfx10_copy_shader_query_gfx(cmd_buffer, false, RADV_SHADER_QUERY_PRIM_GEN_OFFSET(index), va + 16);
       ac_emit_cp_write_data_imm(cs->b, V_371_MICRO_ENGINE, va + 20, 0x80000000);
@@ -1270,8 +1288,9 @@ radv_begin_pg_query(struct radv_cmd_buffer *cmd_buffer, struct radv_query_pool *
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
-   if (pdev->info.gfx_level >= GFX11) {
-      /* On GFX11+, primitives generated query are always emulated. */
+   if (radv_use_gfx11_streamout(pdev)) {
+      /* On GFX11+ and TITAN, primitives generated query are always emulated: nothing answers
+       * SAMPLE_STREAMOUTSTATS there, so the result would never become available. */
       gfx10_copy_shader_query_gfx(cmd_buffer, false, RADV_SHADER_QUERY_PRIM_GEN_OFFSET(index), va);
       ac_emit_cp_write_data_imm(cs->b, V_371_MICRO_ENGINE, va + 4, 0x80000000);
 
@@ -1319,8 +1338,9 @@ radv_end_pg_query(struct radv_cmd_buffer *cmd_buffer, struct radv_query_pool *po
    const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_cmd_stream *cs = cmd_buffer->cs;
 
-   if (pdev->info.gfx_level >= GFX11) {
-      /* On GFX11+, primitives generated query are always emulated. */
+   if (radv_use_gfx11_streamout(pdev)) {
+      /* On GFX11+ and TITAN, primitives generated query are always emulated: nothing answers
+       * SAMPLE_STREAMOUTSTATS there, so the result would never become available. */
       gfx10_copy_shader_query_gfx(cmd_buffer, false, RADV_SHADER_QUERY_PRIM_GEN_OFFSET(index), va + 16);
       ac_emit_cp_write_data_imm(cs->b, V_371_MICRO_ENGINE, va + 20, 0x80000000);
 
@@ -1367,7 +1387,7 @@ radv_copy_pg_query_result(struct radv_cmd_buffer *cmd_buffer, struct radv_query_
 
    radv_query_shader(cmd_buffer, VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT, pool->bo, first_query * pool->stride, dst_va,
                      pool->stride, stride, query_count, flags, 0, 0,
-                     pool->uses_emulated_queries && pdev->info.gfx_level < GFX11);
+                     pool->uses_emulated_queries && !radv_use_gfx11_streamout(pdev));
 }
 
 /**
@@ -1817,8 +1837,8 @@ radv_create_query_pool(struct radv_device *device, const VkQueryPoolCreateInfo *
                     !pdev->xclipse_taskmesh_emul;
 
    pool->uses_shader_query_buf =
-      pdev->info.gfx_level >= GFX11 && (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ||
-                                        pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT);
+      radv_use_gfx11_streamout(pdev) && (pool->vk.query_type == VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT ||
+                                         pool->vk.query_type == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT);
    /* Xclipse: the emulated (shader-counted) queries use the memory buffer, not GDS. */
    if (pdev->shader_query_mem && pool->uses_emulated_queries)
       pool->uses_shader_query_buf = true;
@@ -1847,7 +1867,7 @@ radv_create_query_pool(struct radv_device *device, const VkQueryPoolCreateInfo *
       pool->stride = 32;
       break;
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT:
-      if (pool->uses_emulated_queries && pdev->info.gfx_level < GFX11) {
+      if (pool->uses_emulated_queries && !radv_use_gfx11_streamout(pdev)) {
          /* When the hardware can use both the legacy and the NGG paths in the same begin/end pair,
           * allocate 2x64-bit values for the emulated counters.
           */
@@ -2192,7 +2212,7 @@ radv_GetQueryPoolResults(VkDevice _device, VkQueryPool queryPool, uint32_t first
          break;
       }
       case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {
-         const bool uses_emulated_queries = pool->uses_emulated_queries && pdev->info.gfx_level < GFX11;
+         const bool uses_emulated_queries = pool->uses_emulated_queries && !radv_use_gfx11_streamout(pdev);
          p_atomic_uint64_t const *src64 = (p_atomic_uint64_t const *)src;
          uint64_t primitive_storage_needed = 0;
 
@@ -2367,6 +2387,8 @@ radv_GetQueryPoolResults(VkDevice _device, VkQueryPool queryPool, uint32_t first
                WRITE_DEST(src32[12]);
          }
 
+         dest = (char *)data + util_bitcount(pool->vk.encode_feedback_flags) *
+                ((flags & VK_QUERY_RESULT_64_BIT) ? 8 : 4);
          if (flags & VK_QUERY_RESULT_WITH_STATUS_BIT_KHR)
             WRITE_DEST(available);
 
@@ -2737,7 +2759,14 @@ radv_CmdWriteTimestamp2(VkCommandBuffer commandBuffer, VkPipelineStageFlags2 sta
       query_va += pool->stride;
    }
 
-   cmd_buffer->active_query_flush_bits |= get_query_flush_bits(pdev, VK_QUERY_TYPE_TIMESTAMP);
+   if (stage != VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT) {
+      /* Only EOP timestamps need to be waited for, TOP_OF_PIPE ones are written by the CP directly. */
+      const enum ac_barrier_flags flush_bits = get_query_flush_bits(pdev, VK_QUERY_TYPE_TIMESTAMP);
+
+      cmd_buffer->active_query_flush_bits |= flush_bits;
+      cmd_buffer->state.pending_timestamp_flush_bits |= flush_bits;
+   }
+
    assert(cs->b->cdw <= cdw_max);
 }
 

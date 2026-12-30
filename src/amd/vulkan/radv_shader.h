@@ -494,7 +494,9 @@ struct radv_shader {
 
    struct radv_shader_debug_info dbg;
 
+   /* With code_only_in_arena, everything of a radv_shader_binary_legacy up to its code. */
    struct radv_shader_binary *binary;
+   bool code_only_in_arena;
 };
 
 struct radv_shader_part {
@@ -577,7 +579,11 @@ struct radv_compiler_info {
       uint32_t multi_sa_dlc : 1;
       /* Taken loop branches are expensive (Xclipse 530): unroll exact-trip-count loops by a factor. */
       uint32_t unroll_loops : 1;
-      uint32_t padding : 9;
+      /* See aco_compiler_options::dpp_fi_valu_drain (all Xclipse models but the 920 and 960). */
+      uint32_t dpp_fi_valu_drain : 1;
+      /* Together with key.bvh_hp64: box nodes with 8 children (Xclipse 960), see radv_bvh_node_hp64_wide. */
+      uint32_t bvh_hp64_wide : 1;
+      uint32_t padding : 7;
    } hw;
 
    /* Misc values included as part of the cache key */
@@ -590,6 +596,14 @@ struct radv_compiler_info {
       uint32_t no_ngg_gs : 1;
       uint32_t load_grid_size_from_user_sgpr : 1;
       uint32_t xclipse_taskmesh_emul : 1;
+      uint32_t xclipse_lds128 : 1;
+      uint32_t xclipse_licm_spec : 1;
+      uint32_t xclipse_runroll : 1;
+      uint32_t xclipse_rt_stack8 : 1;
+      uint32_t xclipse_ps_lds_stack : 1;
+      uint32_t xclipse_ps_lds_varyings : 1;
+      uint32_t xclipse_runroll_nostream : 1;
+      uint32_t xclipse_cs_atomic_w32 : 1;
       uint32_t emulate_ngg_gs_query_pipeline_stat : 1;
       uint32_t primitives_generated_query : 1;
       uint32_t mesh_shader_queries : 1;
@@ -600,6 +614,7 @@ struct radv_compiler_info {
       uint32_t mitigate_smem_oob : 1;
       uint32_t mitigate_smem_with_null_prt : 1;
       uint32_t bvh8 : 1;
+      uint32_t bvh_hp64 : 1; /* RT IP 3.0 (Xclipse 950), see radv_use_bvh_hp64() */
       uint32_t no_rt : 1;
       uint32_t rt_cps : 1;
       uint32_t clear_lds : 1;
@@ -631,7 +646,13 @@ struct radv_compiler_info {
       /* Xclipse: filter single-level 3D textures of nearest-only formats in the shader
        * (radv_nir_lower_xclipse_filter.c, debug.radv_xclipse_filter3d). */
       uint32_t xclipse_filter3d : 1;
-      uint32_t padding : 19;
+      /* Xclipse: filter 16-bit UNORM/SNORM textures, which the hardware samples as nearest, in the shader
+       * (radv_nir_lower_descriptors.c, debug.radv_xclipse_filter16). */
+      uint32_t xclipse_filter16 : 1;
+      /* Waves per SIMD of pixel and compute shaders with scattered texture reads, 0 for no limit. */
+      uint32_t xclipse_scatter_waves : 4;
+      uint32_t xclipse_scatter_waves_cs : 4;
+      uint32_t xclipse_scatter_fixed : 1; /* ... and of those with the same offsets in all pixels */
 
       int32_t force_aniso;
 
@@ -709,6 +730,7 @@ struct radv_compiler_info {
 struct radv_shader_stage;
 
 void radv_optimize_nir(struct nir_shader *shader, bool optimize_conservatively);
+void radv_compact_nir(struct nir_shader *shader);
 void radv_optimize_nir_algebraic_early(nir_shader *shader);
 void radv_optimize_nir_algebraic_late(nir_shader *shader);
 void radv_optimize_nir_algebraic(nir_shader *shader, bool opt_offsets, bool opt_mqsad, enum amd_gfx_level gfx_level);

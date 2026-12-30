@@ -459,10 +459,11 @@ select_ps_epilog(Program* program, void* pinfo, ac_shader_config* config,
       for (unsigned i = 0; i < MAX_DRAW_BUFFERS; i++) {
          struct aco_export_mrt* mrt = &mrts[mrt_num];
          const uint8_t cb_idx = einfo->color_map[i];
-         unsigned col_type = (einfo->color_types >> (cb_idx * 2)) & 0x3;
 
          if (cb_idx == 0xff || !einfo->colors[cb_idx].used)
             continue;
+
+         unsigned col_type = (einfo->color_types >> (cb_idx * 2)) & 0x3;
 
          if (export_fs_mrt_color(&ctx, einfo, colors[cb_idx], i, col_type, mrt)) {
             mrt->target += mrt_num++;
@@ -481,7 +482,9 @@ select_ps_epilog(Program* program, void* pinfo, ac_shader_config* config,
          mrts[1].target++;
       }
 
-      if (ctx.options->gfx_level >= GFX11 && einfo->mrt0_is_dual_src) {
+      /* The blender decides which layout it wants, so this is the hardware's level, not the ISA's:
+       * Xclipse blends like GFX10.3 (as in ac_nir_lower_ps_late). */
+      if (ctx.options->compiler_info->gfx_level >= GFX11 && einfo->mrt0_is_dual_src) {
          create_fs_dual_src_export_gfx11(&ctx, &mrts[0], &mrts[1]);
       } else {
          for (unsigned i = 0; i < mrt_num; i++)

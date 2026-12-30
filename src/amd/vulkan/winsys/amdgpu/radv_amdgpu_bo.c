@@ -16,6 +16,7 @@
 #include "radv_amdgpu_bo.h"
 #include "ac_cmdbuf.h"
 #include "radv_logcat.h"
+#include "radv_xclipse_memstat.h"
 #include <android/log.h>
 
 #include <inttypes.h>
@@ -161,14 +162,14 @@ xclipse_memguard_reject(struct radv_amdgpu_winsys *ws, uint64_t size)
    return false;
 }
 
-/* Winsys-local bo_flags bit (never leaves this file): PAL-style VA map, R|W|X and no MTYPE (0xe).
- * Imported BOs on 0x73a0 get it. */
+/* Winsys-local bo_flags bit (never leaves this file): map without an MTYPE, as the vendor driver does
+ * with imported gralloc and scanout buffers. Imported BOs on 0x73a0 get it. */
 #define RADV_XCLIPSE_VA_MTYPE_DEFAULT (1u << 31)
 
-/* MTYPE for every VA map: 0..5 forces one, -1 = upstream. Default 0 (PAL) on 0x73a0 only.
- * Env first, then Android property. */
+/* RADV_XCLIPSE_MTYPE / debug.radv_xclipse_mtype: 0=none 1=NC 2=WC 3=CC 4=UC 5=RW for every VA map,
+ * whatever it is for. -1 (default) = radv_amdgpu_bo_mtype() decides. */
 static int
-radv_xclipse_mtype(struct radv_amdgpu_winsys *ws)
+radv_xclipse_forced_mtype(void)
 {
    static int mt = -2; /* not sampled yet */
    if (mt != -2)
@@ -188,20 +189,40 @@ radv_xclipse_mtype(struct radv_amdgpu_winsys *ws)
    }
 #endif
 
-   if (v < 0 && ws->info.pci_id == 0x73a0) {
-      v = 0; /* PAL parity on our chip */
-      if (!e)
-         src = "default(0x73a0 PAL parity)";
-   }
-   if (v > 5)
-      v = -1;
-   mt = v;
+   mt = v >= 0 && v <= 5 ? v : -1;
 
    /* Log both arms. */
    static const char *const names[] = {"none/PAL", "NC", "WC", "CC", "UC", "RW"};
    AC_XCLIPSE_LOGP(ANDROID_LOG_INFO, "RADV_ARM", "[ARM] mtype=%d (%s) -- VA maps get %s",
-                       mt, src, mt >= 0 ? names[mt] : "upstream (CC on GFX9+, UC on GL2_BYPASS)");
+                       mt, src, mt >= 0 ? names[mt] : "what the buffer needs");
    return mt;
+}
+
+static uint64_t
+radv_amdgpu_bo_mtype(const struct radv_amdgpu_winsys *ws, uint32_t bo_flags)
+{
+   static const uint64_t mtypes[] = {0,
+                                     AMDGPU_VM_MTYPE_NC,
+                                     AMDGPU_VM_MTYPE_WC,
+                                     AMDGPU_VM_MTYPE_CC,
+                                     AMDGPU_VM_MTYPE_UC,
+                                     AMDGPU_VM_MTYPE_RW};
+   const int forced = radv_xclipse_forced_mtype();
+
+   if (forced >= 0)
+      return mtypes[forced];
+
+   if (ws->info.gfx_level < GFX9 || (bo_flags & RADV_XCLIPSE_VA_MTYPE_DEFAULT))
+      return 0;
+
+   /* Memory the CPU or another engine writes while the GPU polls it: events, the gang semaphore,
+    * DEVICE_COHERENT memory. In any cached type GL2 keeps the first value it read, and the poll
+    * only ends once something else evicts the line (probe/gfx/gpumem poll). */
+   if (bo_flags & RADEON_FLAG_GL2_BYPASS)
+      return AMDGPU_VM_MTYPE_UC;
+
+   /* The Xclipse vendor driver maps everything without an MTYPE (NC). CC gives the same results. */
+   return ws->info.pci_id == 0x73a0 ? 0 : AMDGPU_VM_MTYPE_CC;
 }
 
 static int
@@ -214,24 +235,7 @@ radv_amdgpu_bo_va_op(struct radv_amdgpu_winsys *ws, uint32_t bo_handle, uint64_t
    if (bo_handle) {
       flags = AMDGPU_VM_PAGE_READABLE | AMDGPU_VM_PAGE_EXECUTABLE;
 
-      /* PAL maps every buffer with flags 0xe (R|W|X, no MTYPE). MTYPE_CC made no difference on
-       * any test (identical results and framebuffer hashes), so the default matches PAL.
-       * Untested: concurrent CPU/GPU access to persistent mappings. CC on GFX9+ is upstream.
-       *   RADV_XCLIPSE_MTYPE / debug.radv_xclipse_mtype
-       *   0=none (default on 0x73a0)  1=NC  2=WC  3=CC (upstream)  4=UC  5=RW;  -1/unset elsewhere
-       */
-      const int mt = radv_xclipse_mtype(ws);
-      if (mt >= 0) {
-         static const uint64_t mtv[] = {0, AMDGPU_VM_MTYPE_NC, AMDGPU_VM_MTYPE_WC,
-                                        AMDGPU_VM_MTYPE_CC, AMDGPU_VM_MTYPE_UC, AMDGPU_VM_MTYPE_RW};
-         flags |= mtv[mt];
-      } else if (bo_flags & RADV_XCLIPSE_VA_MTYPE_DEFAULT) {
-         /* PAL maps imported gralloc/scanout buffers with no MTYPE bits (0x0e vs RADV's 0x6e). */
-      } else if ((bo_flags & RADEON_FLAG_GL2_BYPASS) && ws->info.gfx_level >= GFX9) {
-         flags |= AMDGPU_VM_MTYPE_UC;
-      } else if (ws->info.gfx_level >= GFX9) {
-         flags |= AMDGPU_VM_MTYPE_CC;
-      }
+      flags |= radv_amdgpu_bo_mtype(ws, bo_flags);
 
       if (!(bo_flags & RADEON_FLAG_READ_ONLY))
          flags |= AMDGPU_VM_PAGE_WRITEABLE;
@@ -441,6 +445,149 @@ radv_amdgpu_virtual_bo_unmap(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_w
    return r;
 }
 
+/* One kernel mapping inside a sparse resource.
+ *
+ * When a bind replaces the middle or the start of an older mapping, the kernel of the Exynos 2200
+ * keeps the rest of the older one, but with the wrong memory behind it: amdgpu_vm_bo_clear_mappings()
+ * adds the distance in pages to an offset in bytes. The tiles after the new ones then show the
+ * memory from the start of the old mapping. The other Xclipse kernels have the fix.
+ *
+ * So remember every mapping, and map the rest again, to the same memory, before the bind. That cuts
+ * the old mapping at its end, which the kernel gets right, and the page tables never hold a wrong
+ * address. */
+struct radv_amdgpu_sparse_range {
+   struct rb_node node;   /* in the sparse resource, by offset */
+   struct list_head link; /* in the BO */
+   uint64_t offset, size;
+   struct radv_amdgpu_winsys_bo *parent, *bo;
+   uint64_t bo_offset;
+};
+
+static bool
+radv_amdgpu_has_sparse_split_bug(const struct radv_amdgpu_winsys *ws)
+{
+   return ws->info.pci_id == 0x73a0;
+}
+
+static int
+radv_amdgpu_sparse_range_cmp(const struct rb_node *a, const struct rb_node *b)
+{
+   const uint64_t x = rb_node_data(struct radv_amdgpu_sparse_range, a, node)->offset;
+   const uint64_t y = rb_node_data(struct radv_amdgpu_sparse_range, b, node)->offset;
+   return x < y ? 1 : x > y ? -1 : 0;
+}
+
+static void
+radv_amdgpu_sparse_range_add(struct radv_amdgpu_sparse_range *range, struct radv_amdgpu_winsys_bo *parent,
+                             uint64_t offset, uint64_t size, struct radv_amdgpu_winsys_bo *bo, uint64_t bo_offset)
+{
+   range->parent = parent;
+   range->offset = offset;
+   range->size = size;
+   range->bo = bo;
+   range->bo_offset = bo_offset;
+   rb_tree_insert(&parent->sparse_ranges, &range->node, radv_amdgpu_sparse_range_cmp);
+   if (!bo->sparse_bindings.next)
+      list_inithead(&bo->sparse_bindings);
+   list_addtail(&range->link, &bo->sparse_bindings);
+}
+
+static void
+radv_amdgpu_sparse_range_remove(struct radv_amdgpu_sparse_range *range)
+{
+   rb_tree_remove(&range->parent->sparse_ranges, &range->node);
+   list_del(&range->link);
+   FREE(range);
+}
+
+/* The first range that ends after offset. */
+static struct radv_amdgpu_sparse_range *
+radv_amdgpu_sparse_range_find(struct radv_amdgpu_winsys_bo *parent, uint64_t offset)
+{
+   struct radv_amdgpu_sparse_range *found = NULL;
+
+   for (struct rb_node *n = parent->sparse_ranges.root; n;) {
+      struct radv_amdgpu_sparse_range *range = rb_node_data(struct radv_amdgpu_sparse_range, n, node);
+      if (range->offset + range->size > offset) {
+         found = range;
+         n = n->left;
+      } else {
+         n = n->right;
+      }
+   }
+   return found;
+}
+
+/* The kernel drops the mappings of a BO together with the BO. */
+static void
+radv_amdgpu_sparse_ranges_forget(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *bo)
+{
+   if (!bo->base.is_virtual && !bo->sparse_bindings.next)
+      return;
+
+   simple_mtx_lock(&ws->sparse_range_lock);
+   if (bo->base.is_virtual) {
+      rb_tree_foreach_safe (struct radv_amdgpu_sparse_range, range, &bo->sparse_ranges, node)
+         radv_amdgpu_sparse_range_remove(range);
+   } else {
+      list_for_each_entry_safe (struct radv_amdgpu_sparse_range, range, &bo->sparse_bindings, link)
+         radv_amdgpu_sparse_range_remove(range);
+   }
+   simple_mtx_unlock(&ws->sparse_range_lock);
+}
+
+static int
+radv_amdgpu_virtual_bind_tracked(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *parent, uint64_t offset,
+                                 uint64_t size, struct radv_amdgpu_winsys_bo *bo, uint64_t bo_offset)
+{
+   const uint64_t end = offset + size;
+   struct radv_amdgpu_sparse_range *range = bo ? CALLOC_STRUCT(radv_amdgpu_sparse_range) : NULL;
+   int r;
+
+   if (bo && !range)
+      return -ENOMEM;
+
+   simple_mtx_lock(&ws->sparse_range_lock);
+
+   struct radv_amdgpu_sparse_range *old = radv_amdgpu_sparse_range_find(parent, end);
+   if (old && old->offset < end) {
+      const uint64_t kept = end - old->offset;
+      struct radv_amdgpu_sparse_range *rest = CALLOC_STRUCT(radv_amdgpu_sparse_range);
+      r = rest ? radv_amdgpu_virtual_bo_map(ws, parent, end, old->size - kept, old->bo, old->bo_offset + kept) : -ENOMEM;
+      if (r) {
+         FREE(rest);
+         goto fail;
+      }
+      radv_amdgpu_sparse_range_add(rest, parent, end, old->size - kept, old->bo, old->bo_offset + kept);
+      old->size = kept;
+   }
+
+   r = bo ? radv_amdgpu_virtual_bo_map(ws, parent, offset, size, bo, bo_offset)
+          : radv_amdgpu_virtual_bo_unmap(ws, parent, offset, size);
+   if (r)
+      goto fail;
+
+   old = radv_amdgpu_sparse_range_find(parent, offset);
+   while (old && old->offset < end) {
+      struct rb_node *next = rb_node_next(&old->node);
+      if (old->offset < offset)
+         old->size = offset - old->offset;
+      else
+         radv_amdgpu_sparse_range_remove(old);
+      old = next ? rb_node_data(struct radv_amdgpu_sparse_range, next, node) : NULL;
+   }
+   if (bo)
+      radv_amdgpu_sparse_range_add(range, parent, offset, size, bo, bo_offset);
+
+   simple_mtx_unlock(&ws->sparse_range_lock);
+   return 0;
+
+fail:
+   simple_mtx_unlock(&ws->sparse_range_lock);
+   FREE(range);
+   return r;
+}
+
 static VkResult
 radv_amdgpu_winsys_bo_virtual_bind(struct radeon_winsys *_ws, struct radeon_winsys_bo *_parent, uint64_t offset,
                                    uint64_t size, struct radeon_winsys_bo *_bo, uint64_t bo_offset)
@@ -456,7 +603,9 @@ radv_amdgpu_winsys_bo_virtual_bind(struct radeon_winsys *_ws, struct radeon_wins
    /* When the BO is NULL, AMDGPU will reset the PTE VA range to the initial state. Otherwise, it
     * will first unmap all existing VA that overlap the requested range and then map.
     */
-   if (bo) {
+   if (radv_amdgpu_has_sparse_split_bug(ws)) {
+      r = radv_amdgpu_virtual_bind_tracked(ws, parent, offset, size, bo, bo_offset);
+   } else if (bo) {
       r = radv_amdgpu_virtual_bo_map(ws, parent, offset, size, bo, bo_offset);
    } else {
       r = radv_amdgpu_virtual_bo_unmap(ws, parent, offset, size);
@@ -718,6 +867,7 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
    if (radv_xclipse_ibcache_park(ws, bo, bo->xclipse_alignment))
       return;
 
+   radv_amdgpu_sparse_ranges_forget(ws, bo);
    radv_amdgpu_log_bo(ws, bo, true);
    /* Only un-count what was counted: imports never passed through the allocate path. */
    if (bo->churn_counted)
@@ -725,6 +875,14 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
 
    if (bo->base.is_virtual) {
       radv_amdgpu_winsys_virtual_bo_destroy(_ws, _bo);
+      return;
+   }
+
+   if (bo->swapped_out) {
+      radv_amdgpu_bo_va_op(ws, 0, 0, radv_amdgpu_bo_va_size(bo->base.size, bo->flags), bo->base.va, 0, 0,
+                           AMDGPU_VA_OP_CLEAR);
+      ac_drm_va_range_free(bo->va_handle);
+      FREE(bo);
       return;
    }
 
@@ -744,6 +902,7 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
 
    radv_amdgpu_bo_va_op(ws, bo->bo_handle, 0, va_size, bo->base.va, 0, 0, AMDGPU_VA_OP_UNMAP);
    ac_drm_bo_free(ws->dev, bo->bo);
+   radv_xclipse_memstat_add(bo->memstat_slot, bo->base.size, -1);
 
    if (bo->base.initial_domain & RADEON_DOMAIN_VRAM) {
       if (bo->base.vram_no_cpu_access) {
@@ -1047,6 +1206,7 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned 
 
    radv_xclipse_bo_churn(ws, size, true);
    bo->churn_counted = true;
+   bo->memstat_slot = radv_xclipse_memstat_create(size, flags);
 
    bo->bo = buf_handle;
    bo->bo_handle = kms_handle;
@@ -1057,6 +1217,8 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned 
    bo->base.obj_id = (uintptr_t)(buf_handle.abo);
    bo->flags = flags;
    bo->xclipse_alignment = alignment; /* matched by the IB reuse cache */
+   bo->kernel_heap = request.preferred_heap;
+   bo->kernel_flags = request.flags;
 
    if (initial_domain & RADEON_DOMAIN_VRAM) {
       /* Buffers allocated in VRAM with the NO_CPU_ACCESS flag
@@ -1092,6 +1254,77 @@ error_bo_alloc:
 error_va_alloc:
    FREE(bo);
    return result;
+}
+
+static bool
+radv_amdgpu_winsys_bo_can_swap(struct radeon_winsys *_ws, struct radeon_winsys_bo *bo)
+{
+   const struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
+
+   /* Other buffers sit in BO lists by handle, and the handle changes. */
+   return bo->is_local && !bo->is_virtual && !bo->imported && !(bo->initial_domain & RADEON_DOMAIN_VRAM) &&
+          !ws->debug_all_bos && !ws->info.is_virtio;
+}
+
+/* The page table updates below are the ones of a normal free and allocation, and of a sparse bind:
+ * the next submission flushes the TLB of this VM through the ring. */
+static VkResult
+radv_amdgpu_winsys_bo_swap_out(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
+{
+   struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
+   struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
+
+   assert(!bo->swapped_out && !bo->cpu_map);
+
+   if (radv_amdgpu_bo_va_op(ws, 0, 0, radv_amdgpu_bo_va_size(bo->base.size, bo->flags), bo->base.va, 0,
+                            AMDGPU_VM_PAGE_PRT, AMDGPU_VA_OP_REPLACE))
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   ac_drm_bo_free(ws->dev, bo->bo);
+   bo->bo_handle = 0;
+   bo->swapped_out = true;
+   radv_xclipse_memstat_add(bo->memstat_slot, bo->base.size, -1);
+   p_atomic_add(&ws->alloc_tracker->allocated_gtt, -align64(bo->base.size, ws->info.gart_page_size));
+   return VK_SUCCESS;
+}
+
+static VkResult
+radv_amdgpu_winsys_bo_swap_in(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
+{
+   struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
+   struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
+   struct amdgpu_bo_alloc_request request = {
+      .alloc_size = bo->base.size,
+      .phys_alignment = bo->xclipse_alignment,
+      .preferred_heap = bo->kernel_heap,
+      .flags = bo->kernel_flags,
+   };
+   const uint32_t va_flags = bo->flags & ~RADEON_FLAG_VM_UPDATE_WAIT;
+   ac_drm_bo handle;
+   uint32_t kms_handle = 0;
+
+   assert(bo->swapped_out);
+
+   if (xclipse_memguard_reject(ws, bo->base.size) || ac_drm_bo_alloc(ws->dev, &request, &handle))
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+
+   if (ac_drm_bo_export(ws->dev, handle, amdgpu_bo_handle_type_kms, &kms_handle) ||
+       radv_amdgpu_bo_va_op(ws, kms_handle, 0, bo->base.size, bo->base.va, va_flags, 0, AMDGPU_VA_OP_REPLACE)) {
+      ac_drm_bo_free(ws->dev, handle);
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   }
+
+   /* If this fails, the padding page keeps reading zero, which is as good. */
+   if (bo->flags & RADEON_FLAG_VM_PAD_1PAGE)
+      radv_amdgpu_bo_va_op(ws, kms_handle, 0, 4096, bo->base.va + align64(bo->base.size, 4096),
+                           va_flags | RADEON_FLAG_READ_ONLY, 0, AMDGPU_VA_OP_REPLACE);
+
+   bo->bo = handle;
+   bo->bo_handle = kms_handle;
+   bo->swapped_out = false;
+   radv_xclipse_memstat_add(bo->memstat_slot, bo->base.size, 1);
+   p_atomic_add(&ws->alloc_tracker->allocated_gtt, align64(bo->base.size, ws->info.gart_page_size));
+   return VK_SUCCESS;
 }
 
 static void *
@@ -1323,6 +1556,7 @@ radv_amdgpu_winsys_bo_from_fd(struct radeon_winsys *_ws, int fd, unsigned priori
 
    if (info.preferred_heap & AMDGPU_GEM_DOMAIN_VRAM) {
       bo->base.vram_no_cpu_access = !!(info.alloc_flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS);
+      bo->base.gfx12_allow_dcc = !!(info.alloc_flags & AMDGPU_GEM_CREATE_GFX12_DCC);
       initial |= RADEON_DOMAIN_VRAM;
    }
    if (info.preferred_heap & AMDGPU_GEM_DOMAIN_GTT)
@@ -1724,6 +1958,9 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
    ws->base.buffer_virtual_bind = radv_amdgpu_winsys_bo_virtual_bind;
    ws->base.buffer_get_flags_from_fd = radv_amdgpu_bo_get_flags_from_fd;
    ws->base.buffer_make_resident = radv_amdgpu_winsys_bo_make_resident;
+   ws->base.buffer_can_swap = radv_amdgpu_winsys_bo_can_swap;
+   ws->base.buffer_swap_out = radv_amdgpu_winsys_bo_swap_out;
+   ws->base.buffer_swap_in = radv_amdgpu_winsys_bo_swap_in;
    ws->base.dump_bo_ranges = radv_amdgpu_dump_bo_ranges;
    ws->base.dump_bo_log = radv_amdgpu_dump_bo_log;
    ws->base.bo_wait_for_idle = radv_amdgpu_bo_wait_for_idle;

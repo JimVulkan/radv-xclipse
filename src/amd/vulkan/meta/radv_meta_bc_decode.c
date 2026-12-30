@@ -18,6 +18,7 @@
 #include "radv_cpushare.h"
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <sys/system_properties.h>
 #include <time.h>
 #include "util/simple_mtx.h"
 #include "util/u_atomic.h"
@@ -413,7 +414,7 @@ get_pipeline_layout(struct radv_device *device, VkPipelineLayout *layout_out)
 
    const VkPushConstantRange pc_range = {
       .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
-      .size = 48,
+      .size = 60,
    };
 
    return vk_meta_get_pipeline_layout(&device->vk, &device->meta_state.device, &desc_info, &pc_range, &key, sizeof(key),
@@ -620,6 +621,50 @@ bc_hist_init(struct radv_device *device)
    return true;
 }
 
+/* BC7 transcode block cache: 2^18 two-way sets of 64 bytes (16 MiB, 2^19 entries), keyed by the
+ * source block (bc_decoder.glsl BC_BLOCK_CACHE). Device memory, no CPU access, not cleared: an entry
+ * only validates when its key matches the block mixed with its own result. Allocated at the first
+ * BC7 upload. setprop debug.radv_xclipse_bc_cache 0 (or RADV_XCLIPSE_BC_CACHE=0) turns it off. */
+#define BC_CACHE_ENTRIES (1u << 18)
+#define BC_CACHE_BYTES   (BC_CACHE_ENTRIES * 64u)
+
+static bool
+bc_cache_enabled(void)
+{
+   static int v = -1;
+   if (v < 0) {
+      const char *e = getenv("RADV_XCLIPSE_BC_CACHE");
+      int r = !(e && e[0] == '0');
+#ifdef __ANDROID__
+      char p[PROP_VALUE_MAX] = {0};
+      if (!(e && e[0]) && __system_property_get("debug.radv_xclipse_bc_cache", p) > 0 && p[0])
+         r = p[0] != '0';
+#endif
+      v = r;
+   }
+   return v;
+}
+
+static uint64_t
+bc_cache_va(struct radv_device *device)
+{
+   if (!bc_cache_enabled())
+      return 0;
+   mtx_lock(&device->meta_state.mtx);
+   if (!device->meta_state.xclipse_bc.cache_tried) {
+      device->meta_state.xclipse_bc.cache_tried = true;
+      if (radv_bo_create(device, NULL, BC_CACHE_BYTES, 4096, RADEON_DOMAIN_VRAM,
+                         RADEON_FLAG_NO_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING,
+                         RADV_BO_PRIORITY_UPLOAD_BUFFER, 0, true, &device->meta_state.xclipse_bc.cache_bo) == VK_SUCCESS)
+         device->meta_state.xclipse_bc.cache_va = radv_buffer_get_va(device->meta_state.xclipse_bc.cache_bo);
+      else
+         device->meta_state.xclipse_bc.cache_bo = NULL;
+   }
+   const uint64_t va = device->meta_state.xclipse_bc.cache_va;
+   mtx_unlock(&device->meta_state.mtx);
+   return va;
+}
+
 static bool
 bc_resources_init(struct radv_device *device)
 {
@@ -640,6 +685,8 @@ radv_device_finish_meta_xclipse_bc(struct radv_device *device)
       radv_bo_destroy(device, NULL, device->meta_state.xclipse_bc.hist_bo);
    if (device->meta_state.xclipse_bc.eac_lut_bo)
       radv_bo_destroy(device, NULL, device->meta_state.xclipse_bc.eac_lut_bo);
+   if (device->meta_state.xclipse_bc.cache_bo)
+      radv_bo_destroy(device, NULL, device->meta_state.xclipse_bc.cache_bo);
    memset(&device->meta_state.xclipse_bc, 0, sizeof(device->meta_state.xclipse_bc));
 }
 
@@ -726,6 +773,13 @@ bc_decode(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkImageL
    }
    radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, device->meta_state.xclipse_bc.hist_bo);
    radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, device->meta_state.xclipse_bc.eac_lut_bo);
+
+   /* Only the BC7 re-encodes (BC3 / ASTC carrier) read the cache. */
+   const enum bc_variant base_variant = bc_variant(format);
+   const uint64_t cache_va =
+      (base_variant == BC_VARIANT_BC3 || base_variant == BC_VARIANT_ASTC7) ? bc_cache_va(device) : 0;
+   if (cache_va)
+      radv_cs_add_buffer(device->ws, cmd_buffer->cs->b, device->meta_state.xclipse_bc.cache_bo);
 
    const bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
    const uint32_t base_slice = is_3d ? offset.z : subresource->baseArrayLayer;
@@ -838,10 +892,11 @@ bc_decode(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkImageL
 #else
    const int hash_slot = -1;
 #endif
-   const unsigned push_constants[12] = {
+   const unsigned push_constants[15] = {
       offset.x, offset.y, base_slice, bc_shader_format(format), image->vk.image_type,
       extent.width, extent.height, (unsigned)hash_slot,
       (unsigned)src_va, (unsigned)(src_va >> 32), src_row_blocks, src_slice_blocks,
+      (unsigned)cache_va, (unsigned)(cache_va >> 32), BC_CACHE_ENTRIES - 1u,
    };
    radv_meta_push_constants(cmd_buffer, p_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push_constants),
                             push_constants);
@@ -851,9 +906,11 @@ bc_decode(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkImageL
     * One invocation per 4x4 block, so the dispatch is ceil(texels/4) / 8. Change together with
     * bc_decoder.glsl.
     */
+   /* The BC7 re-encodes run 16x16 workgroups (BC_CACHE in bc_decoder.glsl), the rest 8x8. */
+   const uint32_t wg = (base_variant == BC_VARIANT_BC3 || base_variant == BC_VARIANT_ASTC7) ? 16 : 8;
    const struct radv_dispatch_info info = {
-      .blocks = {DIV_ROUND_UP(DIV_ROUND_UP(extent.width, 4), 8),
-                 DIV_ROUND_UP(DIV_ROUND_UP(extent.height, 4), 8), slice_count},
+      .blocks = {DIV_ROUND_UP(DIV_ROUND_UP(extent.width, 4), wg),
+                 DIV_ROUND_UP(DIV_ROUND_UP(extent.height, 4), wg), slice_count},
    };
    /* Mark this dispatch as a decode so radv_emit_cache_flush() does not drain the post-decode flush
     * a previous decode left pending. Covers only the dispatch emission. */

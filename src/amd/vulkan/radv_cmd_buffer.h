@@ -213,6 +213,7 @@ struct radv_descriptor_state {
    struct radv_push_descriptor_set push_set;
    uint32_t dynamic_buffers[4 * MAX_DYNAMIC_BUFFERS];
    uint32_t dynamic_offset_count;
+   uint32_t dynamic_offset_end; /* end of the dynamic buffers written by the bound sets */
    bool need_dynamic_descriptors_offset_addr;
    uint32_t dynamic_descriptors_offsets[MAX_SETS];
    bool dirty_dynamic;
@@ -331,6 +332,10 @@ struct radv_cmd_state {
    struct radv_meta_saved_state meta;
 
    enum ac_barrier_flags flush_bits;
+
+   /* Flush bits required to wait for pending EOP timestamps. */
+   enum ac_barrier_flags pending_timestamp_flush_bits;
+
    /* Earliest PWS acquire point required by the currently pending flush_bits*/
    enum ac_pws_acquire_point pws_acquire_point;
 
@@ -344,6 +349,8 @@ struct radv_cmd_state {
    unsigned bc_decode_active;
    unsigned active_occlusion_queries;
    bool perfect_occlusion_queries_enabled;
+   /* Xclipse 950: an occlusion query ended and nothing has waited for its counter dump yet. */
+   bool occlusion_dump_busy;
    unsigned active_pipeline_queries;
    unsigned active_emulated_pipeline_queries;
    unsigned active_pipeline_ace_queries; /* Task shader invocations query */
@@ -400,7 +407,8 @@ struct radv_cmd_state {
 
    VkLineRasterizationModeEXT line_rast_mode;
    unsigned vgt_outprim_type;
-   unsigned guardband_raster_prim;
+
+   float guardband_clip_discard_distance;
 
    uint32_t vtx_base_sgpr;
    uint8_t vtx_emit_num;
@@ -427,8 +435,15 @@ struct radv_cmd_state {
    uint32_t last_primitive_restart_index;
    int32_t last_index_type;
    int32_t last_primitive_restart_en;
+   uint8_t xclipse_budget; /* PA_SC_BINNER_CNTL_1 as last written: 0 unknown, 1 cntl_1, 2 cntl_1_big_ps */
    uint8_t xclipse_zpp; /* PA_SC_BINNER_CNTL_2.ZPP_ENABLED as last written: 0 unknown, 1 off, 2 on */
+   uint16_t xclipse_rolls; /* Draws of this rendering that came with new graphics state, up to radv_xclipse_roll_max() */
    uint8_t xclipse_vrs; /* Coarse rate this driver last forced: 0 none, bit 0 = 2 wide, bit 1 = 2 high */
+   /* Xclipse task emulation: next free draw/payload ring entry + 1; 0 = unknown, the next task draw
+    * waits for earlier mesh shaders and starts at entry 0. */
+   uint32_t xclipse_task_pos;
+   /* The last task draw was indirect: the next free entry is in the task BO, not in xclipse_task_pos. */
+   bool xclipse_task_pos_in_mem;
    /* The descriptor-set BO last added to cmd_buffer->cs (sets from one pool share it). The state is
     * cleared with the CS, so the BO is in the CS's list while this is set. */
    struct radeon_winsys_bo *last_set_bo;

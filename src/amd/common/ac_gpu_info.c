@@ -242,16 +242,31 @@ ac_titan_regmap_set_level(uint32_t level)
  * Its CNTL_2 is 0x03e00800 (on TITAN's map CNTL_2 sits at ctx 0x313): the 530's bits plus bit 11
  * ZPP_ENABLED, the binner's depth pre-pass. ZPP is left out: it takes perfax zpass (8 back-to-front
  * depth-tested layers) from 0.95 to 0.43 ms but dense geometry from 4.7 to 7.2 ms (the vendor's
- * 7.4), and neither ZPP_OPTIMIZATION nor an area threshold keeps geometry fast. Opt in with
- * RADV_XCLIPSE_PBB_CNTL2=03e00800. Against upstream binning, perfax 2026-11-17: fill_disc 1.12 ->
+ * 7.4), and neither ZPP_OPTIMIZATION nor an area threshold keeps geometry fast, so it is per draw
+ * (zpp_max 16384). Tab S10 FE+ 2026-12-23, off -> per draw (vendor): perfax zswap 5.44 -> 0.42 ms (0.44),
+ * zpass 0.95 -> 0.42 (0.43), perfgame G-buffer 0.76 -> 0.42 (0.43), deferred 1.36 -> 0.98 (1.01), gdepth
+ * 1.81 -> 1.15 (1.20). The cap from two occluding grids by vertices per draw: an expensive shader gains 52%
+ * at 1.5k, 33% at 3.5k, 9% at 6k and 6% at 13.8k (0.4 to 3 ms), flat colour loses 11 to 16% from 3.5k up
+ * (0.1 ms) and 27% at 25k. Other batch budgets (512, 1024 prims), square bins of 64 and 128 and one state
+ * are level or slower. Pixel shaders of at most 160 bytes stop at 2048 vertices (zpp_max_short_ps): two flat
+ * colour grids 0.76 -> 0.69 ms at 3.5k vertices per draw and 1.04 -> 0.86 at 13.8k (vendor 0.71 and 0.86),
+ * while 864 vertices still gain 5% from the pre-pass (A56 2026-12-23).
+ * Against upstream binning, perfax 2026-11-17: fill_disc 1.12 ->
  * 0.59 ms, fill_dep 1.33 -> 0.89, geom 6.3 -> 5.0, blit 0.95 -> 0.64, zrej 1.68 -> 1.46, fill_tex 3.18 ->
  * 2.93, msaa 11.0 -> 10.1, fill_flat 0.94 -> 0.98 (the one loss).
  * The 550 row is the vendor's on the A57 (64x64 bins, 4/32 states, 512 prims per batch, 169
- * allocations; CNTL_2 with ZPP in the vendor stream, left out as on the 540) and is on. Against
+ * allocations; CNTL_2 with ZPP in the vendor stream, per draw here) and is on. Against
  * upstream binning, perfax 2026-11-18 (two interleaved rounds): fill_dep 1.17 -> 0.86 ms, fill_disc
  * 0.89-0.99 -> 0.61, zpass 1.05 -> 0.60-0.64 (the vendor's 0.61 with ZPP), zrej 1.61 -> 1.49,
  * fill_tex 2.64-2.74 -> 2.44, upload 3.3-3.4 -> 0.86, blit 1.04 -> 0.69, copy 1.4 -> 1.1; geometry
  * unchanged, fill_flat and pass_small about 5% slower.
+ * Its ZPP is per draw (zpp_max 16384). A57 2026-12-23, off -> per draw (vendor): perfax zswap 5.55 ->
+ * 0.32 ms (0.36), zpass 0.59 -> 0.32 (0.32), pass_small 3.09 -> 2.93, perfgame G-buffer 0.45 -> 0.37-0.39
+ * (0.39), gdepth 1.16 -> 1.02-1.10 (1.08), deferred 0.95 -> 0.88-0.93 (0.89-0.95). The cap from two
+ * occluding grids, on against off by vertices per draw: with a short shader -7% up to 13.8k, +4% at 25k and
+ * -2% at 98k; with an expensive one -5% up to 13.8k and even above; flat geom +7% at 25k and +15% at 98k.
+ * 1792 prims per batch gives flat grids of 55k to 1.5M vertices 25 to 34% but slows the G-buffer by up to
+ * 8%, so the batch budget stays the vendor's.
  * The 950 row is the vendor's on the S26 FE (128x128 bins, 4/8 states, 512 prims per batch, 169
  * allocations; ZPP left out) and is on. Perfax 2026-11-18, three interleaved rounds: fill_tex 0.48
  * -> 0.42-0.43 ms, fill_dep 0.33 -> 0.24-0.28, fill_disc 0.24 -> 0.18, zpass 0.27 -> 0.19 (vendor
@@ -275,18 +290,27 @@ ac_titan_regmap_set_level(uint32_t level)
  * (the vendor's own driver: 3.62); with 512 it costs 1.32. Perfax 2026-11-18, one run per arm, without
  * these settings -> with them: zpass 0.48 -> 0.32 ms, fill_disc 0.53 -> 0.30, zonly 1.18 -> 1.14,
  * perfgame G-buffer 0.26 -> 0.15, gdepth 0.59 -> 0.38, deferred 0.40 -> 0.28. 512 against 1792 at other
- * mesh sizes: 25k vertices per draw 0.43 against 0.40 ms, 393k 0.84 against 0.76, 885k 1.03 against 1.30. */
+ * mesh sizes: 25k vertices per draw 0.43 against 0.40 ms, 393k 0.84 against 0.76, 885k 1.03 against 1.30.
+ * Draws with a long pixel shader do take the vendor's budget, see radv_xclipse_big_ps().
+ * The 530 row is the vendor's except for the bins, 32x32 instead of a size computed from the targets
+ * (64x64 or 32x64 at 4 bytes per pixel): the texture caches of its two compute units are small, and
+ * the pixels of a smaller bin sample texels that are closer together. perfax 1080p, 2026-12-24, 64x64
+ * -> 32x32 -> vendor: fill_tex (8 bilinear samples) 2.90 -> 2.21 -> 2.43 ms, fill_aniso 18.3 -> 15.2 ->
+ * 21.1, swap 5.76 -> 4.51 -> 4.72; worst fill_disc +5%, draws and draws_state +3 to 5%, zpass +3%.
+ * perfgame and the geometry axes are level. 32x16 gives 1.56 on fill_tex but costs zpass 35%, msaa and
+ * draws 8% and the G-buffer 3%. The 550 keeps the vendor's 64x64: 64x32 gives fill_tex and swap 8%, takes
+ * 8% on blit and changes nothing in perfgame, 32x32 costs zpass 30% (A57 2026-12-24). */
 static const struct ac_xclipse_chip ac_xclipse_chips[AC_XCLIPSE_MODEL_COUNT] = {
    /*                       name       codename         titan  rt     ctxinit nopf   pacing unstable */
    [AC_XCLIPSE_NONE]    = {"none",    NULL,            false, true,  false,  false, false, false},
    [AC_XCLIPSE_920]     = {"920",     "VANGOGHLITE",   false, true,  false,  false, true,  false,
                            {64, 3, 8, 0x03ff0154, 0x00c00000, true, 0, 3000}},
    [AC_XCLIPSE_530]     = {"530",     "TITAN",         true,  false, true,   false, false, false,
-                           {0, 4, 32, 0x06ff0154, 0x03e00000, true, 0, 4096}},
+                           {32, 4, 32, 0x06ff0154, 0x03e00000, true, 0, 4096}},
    [AC_XCLIPSE_940]     = {"940",     "MAGELLAN CARL", true,  true,  true,   true,  false, false,
-                           {64, 4, 32, 0x01ff00a9, 0x03e00000, true, 128, 4096}},
+                           {64, 4, 32, 0x01ff00a9, 0x03e00000, true, 128, 4096, 0x06ff0154}},
    [AC_XCLIPSE_540]     = {"540",     "ARIEL",         true,  false, true,   true,  false, false,
-                           {32, 4, 32, 0x06ff0154, 0x03e00000, true, 64}},
+                           {32, 4, 32, 0x06ff0154, 0x03e00000, true, 64, 16384, 0, 2048}},
    /* The 950's early vsprobe timeouts and the 960's draw timeouts were mid-IB preemption with
     * register shadowing, now off on every Xclipse (see has_kernelq_reg_shadowing). The 950's BVH
     * build hang predates that and is untested since. */
@@ -297,7 +321,7 @@ static const struct ac_xclipse_chip ac_xclipse_chips[AC_XCLIPSE_MODEL_COUNT] = {
    /* The 550 is the 540 one generation on: no RT (its vendor driver exposes none), and like the
     * other TITAN-map chips no CP DMA prefetch. */
    [AC_XCLIPSE_550]     = {"550",     "TRITON",        true,  false, true,   true,  false, false,
-                           {64, 4, 32, 0x01ff00a9, 0x03e00000, true}},
+                           {64, 4, 32, 0x01ff00a9, 0x03e00000, true, 0, 16384}},
    [AC_XCLIPSE_UNKNOWN] = {"unknown", NULL,            false, true,  false,  false, false, false},
 };
 
@@ -372,8 +396,8 @@ ac_xclipse_mesh_shaders(const struct radeon_info *info)
  * gfx_probe 19/19, vktest 25/0, MSAA edge resolves bit-exact with the vendor at 2x/4x. 530 (RTL A55):
  * 14.07 -> 6.28 ms (vendor 5.63), mse exact. 550 (RTL A57): 9.8-10.3 -> 4.43-4.45 ms (vendor 4.11),
  * mse 2x/4x hashes = vendor. 950 (RTL S26 FE): 3.03-3.10 -> 0.89-0.90 ms (vendor 0.98), mse = vendor.
- * On by default on the 530, 550, 920, 940, 950 and 960, the chips
- * measured; 1 forces it on, 0 off, on any Xclipse. 8x stays hidden:
+ * 540 (RTL Tab S10 FE+, 2026-12-23): 9.7-9.9 -> 4.1-5.7 ms (vendor 4.3-4.6).
+ * On by default on every chip but the unknown ones; 1 forces it on, 0 off, on any Xclipse. 8x stays hidden:
  * the CB and texture unit disagree on the 8x 64KB_R_X layout with or without FMASK. */
 bool
 ac_xclipse_fmask(const struct radeon_info *info)
@@ -385,8 +409,9 @@ ac_xclipse_fmask(const struct radeon_info *info)
    }
    if (info->xclipse_model == AC_XCLIPSE_NONE || knob == 0)
       return false;
-   return knob > 0 || info->xclipse_model == AC_XCLIPSE_530 || info->xclipse_model == AC_XCLIPSE_550 ||
-          info->xclipse_model == AC_XCLIPSE_920 || info->xclipse_model == AC_XCLIPSE_940 ||
+   return knob > 0 || info->xclipse_model == AC_XCLIPSE_530 || info->xclipse_model == AC_XCLIPSE_540 ||
+          info->xclipse_model == AC_XCLIPSE_550 || info->xclipse_model == AC_XCLIPSE_920 ||
+          info->xclipse_model == AC_XCLIPSE_940 ||
           info->xclipse_model == AC_XCLIPSE_950 ||
           info->xclipse_model == AC_XCLIPSE_960;
 }
@@ -496,6 +521,22 @@ ac_xclipse_filter3d(void)
       knob = xclipse_knob_int("RADV_XCLIPSE_FILTER3D", "debug.radv_xclipse_filter3d", &src);
    }
    return knob != 0;
+}
+
+/* RADV_XCLIPSE_FILTER16 / debug.radv_xclipse_filter16: filter 1D, 2D and cube textures with 16-bit
+ * UNORM/SNORM channels, which the texture unit samples as nearest, in the shader
+ * (radv_nir_lower_descriptors.c). Off by default, 1 = on: the format is only known at run time, so every
+ * shader that samples pays for it. On 59 game shaders it added 31% instructions to those with the min/max
+ * emulation and 85% to those without, and 40% compile time. Read once per process. */
+bool
+ac_xclipse_filter16(void)
+{
+   static int knob = -2;
+   if (knob == -2) {
+      const char *src;
+      knob = xclipse_knob_int("RADV_XCLIPSE_FILTER16", "debug.radv_xclipse_filter16", &src);
+   }
+   return knob > 0;
 }
 
 unsigned
@@ -837,9 +878,9 @@ ac_fill_compiler_info(struct radeon_info *info, const struct drm_amdgpu_info_dev
 {
    /* We use ac_compiler_info for shader cache keys, so make sure there is no padding. */
    STATIC_ASSERT(sizeof(enum amd_gfx_level) == 4);
-   /* Upstream is 60; we add desc_gfx_level (4 bytes). This struct is a shader-cache key and must
-    * stay padding-free. */
-   STATIC_ASSERT(sizeof(struct ac_compiler_info) == 64);
+   /* Upstream is 60; we add desc_gfx_level and scratch_wavesize_granularity (4 bytes each). This
+    * struct is a shader-cache key and must stay padding-free. */
+   STATIC_ASSERT(sizeof(struct ac_compiler_info) == 68);
 
    struct ac_compiler_info *out = &info->compiler_info;
 
@@ -907,6 +948,9 @@ ac_fill_compiler_info(struct radeon_info *info, const struct drm_amdgpu_info_dev
       out->wave64_vgpr_encode_granularity = 4;
    }
    out->min_wave64_vgpr_alloc = out->wave64_vgpr_alloc_granularity;
+
+   /* A property of the registers, not of the ISA: Xclipse counts in 1024 bytes. */
+   out->scratch_wavesize_granularity = info->gfx_level >= GFX11 ? 256 : 1024;
    out->max_vgpr_alloc = 256;
 
    out->num_simd_per_compute_unit = info->gfx_level >= GFX10 ? 2 : 4;
@@ -1850,7 +1894,9 @@ void ac_fill_bug_info(struct radeon_info *info)
     */
    info->has_vrs_ds_export_bug = info->family == CHIP_NAVI21 ||
                                  info->family == CHIP_NAVI22 ||
-                                 info->family == CHIP_VANGOGH;
+                                 /* The Xclipse 920 is a CHIP_VANGOGH here, but it has no such bug and shades these
+                                  * at the coarse rate, as the vendor driver reports. */
+                                 (info->family == CHIP_VANGOGH && info->xclipse_model == AC_XCLIPSE_NONE);
 
    /* GFX12 is affected by random GPU hangs when VRS rates are exported by the
     * last VGT stage under some conditions that are unclear. One possible
@@ -1924,7 +1970,12 @@ void ac_fill_feature_info(struct radeon_info *info, const struct drm_amdgpu_info
 {
    info->r600_has_virtual_memory = true;
 
-   info->has_userptr = !info->is_virtio;
+   /* The kernels of the Xclipse 530, 540 and 550 refuse every host pointer (EINVAL): these GPUs do not snoop
+    * the CPU caches, so FORCE_WRITECOMBINE makes all buffers write-combined and rejects cached pages
+    * (measured with probe/gfx/userptr_probe and hostcoh). The vendor drivers have no
+    * VK_EXT_external_memory_host there. */
+   info->has_userptr = !info->is_virtio && info->xclipse_model != AC_XCLIPSE_530 &&
+                       info->xclipse_model != AC_XCLIPSE_540 && info->xclipse_model != AC_XCLIPSE_550;
    info->has_syncobj = true;
    info->has_fence_to_handle = true;
 
@@ -2522,9 +2573,9 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
    info->discardable_allows_big_page = info->gfx_level >= GFX10_3 && info->gfx_level < GFX12 &&
                                        info->has_dedicated_vram;
 
-   /* Compute the scratch WAVESIZE granularity in bytes. */
-   info->scratch_wavesize_granularity_shift = info->gfx_level >= GFX11 ? 8 : 10;
-   info->scratch_wavesize_granularity = BITFIELD_BIT(info->scratch_wavesize_granularity_shift);
+   /* The compiler aligns to the same value. */
+   info->scratch_wavesize_granularity = info->compiler_info.scratch_wavesize_granularity;
+   info->scratch_wavesize_granularity_shift = util_logbase2(info->scratch_wavesize_granularity);
 
    /* The maximum number of scratch waves. The number is only a function of the number of CUs.
     * It should be large enough to hold at least 1 threadgroup. Use the minimum per-SA CU count.
@@ -2591,6 +2642,15 @@ ac_query_gpu_info(int fd, void *dev_p, struct radeon_info *info,
          /* Clear out max submitted IB count for IPs that have no queues. */
          if (!info->ip[i].num_queues)
             info->max_submitted_ibs[i] = 0;
+      }
+
+      /* sgpu has no AMDGPU_INFO_MAX_IBS, and its versions for Linux 6.12 (Xclipse 550 and 960) reject a
+       * submission with more than 16 IBs for one queue (MAX_NO_OF_IBS). The limit is used on every
+       * Xclipse because the other models can get such a kernel with an update.
+       */
+      if (info->xclipse_model != AC_XCLIPSE_NONE) {
+         for (unsigned i = 0; i < AMD_NUM_IP_TYPES; ++i)
+            info->max_submitted_ibs[i] = MIN2(info->max_submitted_ibs[i], 16);
       }
    }
 
@@ -3471,7 +3531,8 @@ void ac_get_task_info(const struct radeon_info *info,
     *    # Adding 256 mitigates the performance loss from increasing num_entries.
     */
    const uint32_t payload_entry_size = 16384 + AMD_MEMCHANNEL_INTERLEAVE_BYTES;
-   const uint16_t num_entries = get_task_num_entries(info->family);
+   /* Xclipse emulates the rings: an indirect draw that does not fit takes several passes. */
+   const uint16_t num_entries = info->xclipse_model != AC_XCLIPSE_NONE ? 1024 : get_task_num_entries(info->family);
    const uint32_t draw_ring_bytes = num_entries * AC_TASK_DRAW_ENTRY_BYTES;
    const uint32_t payload_ring_bytes = num_entries * payload_entry_size;
 

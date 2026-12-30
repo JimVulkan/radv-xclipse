@@ -242,11 +242,18 @@ static const struct debug_named_value mesa_spirv_debug_control[] = {
 
 DEBUG_GET_ONCE_FLAGS_OPTION(mesa_spirv_debug, "MESA_SPIRV_DEBUG", mesa_spirv_debug_control, 0)
 
+/* Read once: on Android an unset option is a system property lookup, 1.7% of the pipeline
+ * compile time when done for every shader. */
+static const char *mesa_spirv_dump_path;
+static const char *mesa_spirv_read_path;
+
 /* DO NOT CALL THIS FUNCTION DIRECTLY. Use mesa_spirv_debug_init() instead */
 static void
 initialize_mesa_spirv_debug(void)
 {
    mesa_spirv_debug = debug_get_option_mesa_spirv_debug();
+   mesa_spirv_dump_path = os_get_option_secure_dup("MESA_SPIRV_DUMP_PATH");
+   mesa_spirv_read_path = os_get_option_secure_dup("MESA_SPIRV_READ_PATH");
 }
 
 static void
@@ -7918,14 +7925,14 @@ spirv_to_nir(const uint32_t *words, size_t word_count,
 
    _mesa_blake3_compute(words, word_count * sizeof(uint32_t), b->shader->info.source_blake3);
 
-   const char *dump_path = os_get_option_secure("MESA_SPIRV_DUMP_PATH");
+   const char *dump_path = mesa_spirv_dump_path;
    if (dump_path) {
       char blake3_str[BLAKE3_HEX_LEN];
       _mesa_blake3_format(blake3_str, b->shader->info.source_blake3);
       vtn_dump_shader(b, dump_path, blake3_str);
    }
 
-   const char *read_path = os_get_option_secure("MESA_SPIRV_READ_PATH");
+   const char *read_path = mesa_spirv_read_path;
    if (!options->ignore_replacement && read_path) {
       struct spirv_to_nir_options replace_options = *options;
       replace_options.ignore_replacement = true;

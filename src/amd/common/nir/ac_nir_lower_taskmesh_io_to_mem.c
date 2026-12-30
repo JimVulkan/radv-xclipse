@@ -7,6 +7,7 @@
 #include "ac_gpu_info.h"
 #include "ac_nir.h"
 #include "nir_builder.h"
+#include "nir_control_flow.h"
 
 /*
  * These NIR passes are used to lower NIR cross-stage I/O intrinsics
@@ -88,6 +89,97 @@ task_ring_entry_index(nir_builder *b,
    return nir_iand(b, idx, nir_isub(b, num_entries, nir_imm_int(b, 1)));
 }
 
+/* With draw_indirect, the last entry of the draw ring holds what an indirect task draw leaves for the
+ * CP: {draw count, more, ring entry argument of the next indirect draw}. The driver does not know the
+ * size of such a draw. It first dispatches it with AC_TASK_RING_ENTRY_GPU_ROTATED, behind the payloads
+ * of the earlier draws. If the payloads do not fit there, the workgroups only set "more". Then the CP
+ * dispatches the whole grid again with AC_TASK_RING_ENTRY_PASS, after the earlier mesh shaders, as long
+ * as "more" is set. Pass k runs num_entries - 1 workgroups, from ring entry 0.
+ */
+static nir_def *
+task_ring_entry_flag(nir_builder *b, uint32_t flag)
+{
+   return nir_test_mask(b, nir_load_task_ring_entry_amd(b), flag);
+}
+
+static nir_def *
+task_workgroup_count(nir_builder *b)
+{
+   nir_def *g = nir_load_num_workgroups(b);
+   return nir_imul(b, nir_imul(b, nir_channel(b, g, 0), nir_channel(b, g, 1)), nir_channel(b, g, 2));
+}
+
+/* The first workgroup of the current pass. */
+static nir_def *
+task_pass_start(nir_builder *b, lower_tsms_io_state *s)
+{
+   nir_def *last = nir_iadd_imm(b, task_num_entries(b, s), -1);
+   nir_def *pass = nir_iand_imm(b, nir_load_task_ring_entry_amd(b), 0xffff);
+   return nir_bcsel(b, task_ring_entry_flag(b, AC_TASK_RING_ENTRY_PASS), nir_imul(b, pass, last), nir_imm_int(b, 0));
+}
+
+static void
+task_store_cp_info(nir_builder *b, nir_def *val, unsigned offset, lower_tsms_io_state *s)
+{
+   nir_def *last = nir_iadd_imm(b, task_num_entries(b, s), -1);
+   nir_store_buffer_amd(b, val, nir_load_ring_task_draw_amd(b), nir_imm_int(b, 0),
+                        nir_imul_imm(b, last, AC_TASK_DRAW_ENTRY_BYTES), nir_imm_int(b, 0),
+                        .base = offset, .memory_modes = nir_var_shader_out,
+                        .access = ACCESS_COHERENT | ACCESS_CP_GE_COHERENT_AMD);
+}
+
+/* The first workgroup of a dispatch leaves the draw count, "more" and the next free entry. */
+static void
+task_store_draw_count(nir_builder *b, lower_tsms_io_state *s)
+{
+   nir_def *last = nir_iadd_imm(b, task_num_entries(b, s), -1);
+   nir_def *start = task_pass_start(b, s);
+   nir_def *base = nir_bcsel(b, task_ring_entry_flag(b, AC_TASK_RING_ENTRY_PASS), nir_imm_int(b, 0),
+                             nir_iand_imm(b, nir_load_task_ring_entry_amd(b), 0xffff));
+
+   nir_push_if(b, nir_ieq(b, task_workgroup_index(b, s), start));
+   {
+      nir_def *left = nir_isub(b, task_workgroup_count(b), start);
+      nir_def *n = nir_umin(b, left, last);
+      task_store_cp_info(b, nir_vec3(b, n, nir_b2i32(b, nir_ult(b, last, left)),
+                                     nir_ior_imm(b, nir_iadd(b, base, n), AC_TASK_RING_ENTRY_GPU_ROTATED)), 0, s);
+   }
+   nir_pop_if(b, NULL);
+}
+
+/* Wrap the whole shader so that it does nothing if the payloads of a rotated dispatch do not fit, or
+ * in the workgroups of another pass.
+ */
+static void
+task_guard_ring_overflow(nir_shader *shader, lower_tsms_io_state *s)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(shader);
+   nir_cf_list body;
+   nir_cf_extract(&body, nir_before_impl(impl), nir_after_impl(impl));
+
+   nir_builder builder = nir_builder_at(nir_before_impl(impl));
+   nir_builder *b = &builder;
+
+   nir_def *last = nir_iadd_imm(b, task_num_entries(b, s), -1);
+   nir_def *index = task_workgroup_index(b, s);
+   nir_def *base = nir_iand_imm(b, nir_load_task_ring_entry_amd(b), 0xffff);
+   nir_def *overflow = nir_iand(b, task_ring_entry_flag(b, AC_TASK_RING_ENTRY_GPU_ROTATED),
+                                nir_ult(b, last, nir_iadd(b, base, task_workgroup_count(b))));
+   nir_def *other_pass = nir_iand(b, task_ring_entry_flag(b, AC_TASK_RING_ENTRY_PASS),
+                                  nir_uge(b, nir_isub(b, index, task_pass_start(b, s)), last));
+
+   nir_if *nif = nir_push_if(b, nir_ior(b, overflow, other_pass));
+   {
+      nir_def *first = nir_ieq_imm(b, nir_ior(b, index, nir_load_local_invocation_index(b)), 0);
+      nir_push_if(b, nir_iand(b, overflow, first));
+      task_store_cp_info(b, nir_imm_int(b, 1), 4, s);
+      nir_pop_if(b, NULL);
+   }
+   nir_push_else(b, NULL);
+   nir_cf_reinsert(&body, b->cursor);
+   b->cursor = nir_after_cf_node(&nif->cf_node);
+}
+
 static nir_def *
 task_draw_ready_bit(nir_builder *b,
                     lower_tsms_io_state *s)
@@ -150,6 +242,11 @@ task_write_draw_ring(nir_builder *b,
                      lower_tsms_io_state *s)
 {
    nir_def *ptr = task_ring_entry_index(b, s);
+
+   /* The CP finds the draws of a GPU-rotated dispatch at the start of the ring. */
+   if (s->draw_indirect)
+      ptr = nir_bcsel(b, task_ring_entry_flag(b, AC_TASK_RING_ENTRY_GPU_ROTATED), task_workgroup_index(b, s), ptr);
+
    nir_def *ring = nir_load_ring_task_draw_amd(b);
    nir_def *scalar_off = nir_imul_imm(b, ptr, AC_TASK_DRAW_ENTRY_BYTES);
    nir_def *vector_off = nir_imm_int(b, 0);
@@ -229,22 +326,13 @@ lower_task_launch_mesh_workgroups(nir_builder *b,
           * workgroup, the grid packed into the two words the CP copies to user data. */
          nir_def *n = nir_imul(b, nir_imul(b, x, y), z);
          nir_def *xy = nir_ior(b, x, nir_ishl_imm(b, y, 16));
-         task_write_draw_ring(b, nir_vec4(b, n, nir_imm_int(b, 1), xy, z), 0, s);
+         /* firstInstance carries z and this workgroup's ring entry (z <= 65535, entry < 65536): the
+          * mesh shaders find the payload from it, not from the draw index, so the driver can rotate
+          * the ring between draws. */
+         nir_def *zr = nir_ior(b, z, nir_ishl_imm(b, task_ring_entry_index(b, s), 16));
+         task_write_draw_ring(b, nir_vec4(b, n, nir_imm_int(b, 1), xy, zr), 0, s);
 
-         /* The first workgroup stores the draw count in the last ring entry. */
-         nir_if *if_first = nir_push_if(b, nir_ieq_imm(b, task_workgroup_index(b, s), 0));
-         {
-            nir_def *g = nir_load_num_workgroups(b);
-            nir_def *total = nir_imul(b, nir_imul(b, nir_channel(b, g, 0), nir_channel(b, g, 1)),
-                                      nir_channel(b, g, 2));
-            nir_def *last = nir_iadd_imm(b, task_num_entries(b, s), -1);
-            total = nir_umin(b, total, last);
-            nir_store_buffer_amd(b, total, nir_load_ring_task_draw_amd(b), nir_imm_int(b, 0),
-                                 nir_imul_imm(b, last, AC_TASK_DRAW_ENTRY_BYTES), nir_imm_int(b, 0),
-                                 .memory_modes = nir_var_shader_out,
-                                 .access = ACCESS_COHERENT | ACCESS_CP_GE_COHERENT_AMD);
-         }
-         nir_pop_if(b, if_first);
+         task_store_draw_count(b, s);
 
          task_invocation_query(b, s);
          nir_pop_if(b, if_invocation_index_zero);
@@ -363,6 +451,11 @@ ac_nir_lower_task_outputs_to_mem(nir_shader *shader,
                                              filter_task_intrinsics,
                                              lower_task_intrinsics,
                                              &state);
+
+   if (draw_indirect) {
+      task_guard_ring_overflow(shader, &state);
+      progress = true;
+   }
 
    if (progress) {
       /* The nir_shader_lower_instructions pass can't detect the CF changes

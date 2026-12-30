@@ -69,6 +69,9 @@ uint32_t radv_get_indirect_ace_trailer_offset(const VkGeneratedCommandsInfoEXT *
 void radv_prepare_dgc(struct radv_cmd_buffer *cmd_buffer, const VkGeneratedCommandsInfoEXT *pGeneratedCommandsInfo,
                       struct radv_cmd_buffer *state_cmd_buffer, bool cond_render_enabled);
 
+/* Whether vkCmdExecuteGeneratedCommandsEXT has to run the prepare shader. */
+bool radv_dgc_prepare_at_execute(const struct radv_indirect_command_layout *layout);
+
 bool radv_use_dgc_predication(struct radv_cmd_buffer *cmd_buffer,
                               const VkGeneratedCommandsInfoEXT *pGeneratedCommandsInfo);
 

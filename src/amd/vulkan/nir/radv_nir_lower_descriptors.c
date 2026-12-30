@@ -6,6 +6,7 @@
 #include "ac_descriptors.h"
 #include "ac_shader_util.h"
 #include "aco_nir_call_attribs.h"
+#include "gfx10_format_table.h"
 #include "nir.h"
 #include "nir_builder.h"
 #include "radv_descriptor_set.h"
@@ -31,6 +32,7 @@ typedef struct {
    bool xclipse_lower_min_lod;
    bool gfx11_gather_offset;
    bool xclipse_minmax_emul;
+   bool xclipse_filter16;
 
    const struct radv_shader_args *args;
    const struct radv_shader_info *info;
@@ -818,7 +820,8 @@ lower_descriptors_tex(nir_builder *b, lower_descriptors_state *state, nir_tex_in
       return true;
    }
 
-   if (state->xclipse_minlod_emul && plane < 0 && tex->op != nir_texop_fragment_mask_fetch_amd)
+   /* The other operations are left to xclipse_lower_tex_emul. */
+   if (state->xclipse_minlod_emul && plane < 0 && tex->op == nir_texop_tg4)
       xclipse_apply_view_min_lod(b, tex, image);
 
    for (unsigned i = 0; i < tex->num_srcs; i++) {
@@ -1010,6 +1013,26 @@ xclipse_lower_min_lod_instr(nir_builder *b, nir_instr *instr, void *data)
    return true;
 }
 
+/* A level that goes into BASE_LEVEL of a descriptor has to be the same for the whole wave, but the
+ * level of a sample is not: ACO would take the one of the first invocation for all of them. Run the
+ * code between these two once for each level in the wave. Values from there may be used after it. */
+static nir_def *
+xclipse_begin_level_loop(nir_builder *b, nir_def *level)
+{
+   nir_push_loop(b);
+   nir_def *first = nir_read_first_invocation(b, level);
+   nir_push_if(b, nir_ieq(b, first, level));
+   return first;
+}
+
+static void
+xclipse_end_level_loop(nir_builder *b)
+{
+   nir_jump(b, nir_jump_break);
+   nir_pop_if(b, NULL);
+   nir_pop_loop(b, NULL);
+}
+
 /* The GFX11 ISA has no image_gather4 with an offset other than the level-zero forms (_lz_o and
  * _c_lz_o), so VK_AMD_texture_gather_bias_lod gathers with an offset (explicit lod, bias, or the
  * implicit lod the capability gives every gather) cannot be encoded; nor can a compare gather with
@@ -1055,8 +1078,13 @@ lower_gfx11_gather_offset_instr(nir_builder *b, nir_instr *instr, void *data)
    lambda = nir_fmin(b, nir_fmax(b, lambda, nir_imm_float(b, -1.0)), nir_imm_float(b, 16.0));
    nir_def *level = nir_iadd_imm(b, nir_f2i32(b, nir_fceil(b, nir_fadd_imm(b, lambda, 0.5))), -1);
    level = nir_imin(b, nir_imax(b, level, nir_imm_int(b, 0)), nir_isub(b, last, base));
+
+   level = xclipse_begin_level_loop(b, level);
    w3 = nir_bitfield_insert(b, w3, nir_iadd(b, base, level), nir_imm_int(b, 12), nir_imm_int(b, 4));
    nir_src_rewrite(&tex->src[tex_idx].src, nir_vector_insert_imm(b, desc, w3, 3));
+   nir_instr_move(b->cursor, &tex->instr);
+   b->cursor = nir_after_instr(&tex->instr);
+   xclipse_end_level_loop(b);
 
    if (lod_idx >= 0)
       nir_tex_instr_remove_src(tex, lod_idx);
@@ -1095,14 +1123,51 @@ xclipse_mm_neutral(nir_builder *b, nir_alu_type bt, nir_def *is_max)
    return nir_bcsel(b, is_max, nir_imm_int(b, 0), nir_imm_int(b, UINT32_MAX));
 }
 
-/* One level of an emulated MIN/MAX reduction: gather the 2x2 bilinear footprint of each used
- * component at view level `level` (BASE_LEVEL of the T# moved there, as for the gather offset
- * lowering) and reduce the texels with a non-zero weight. Gather order is (i0,j1) (i1,j1)
+/* How the second level of a mip-linear sample blends into the result of the first. */
+struct xclipse_mm_acc {
+   nir_def *acc;   /* first level, vec4 */
+   nir_def *blend; /* whether this is the second level */
+   nir_def *delta; /* weight of the second level */
+};
+
+static nir_def *
+xclipse_mm_accumulate(nir_builder *b, nir_alu_type bt, const struct xclipse_mm_acc *a, unsigned c, nir_def *v)
+{
+   nir_def *acc = nir_channel(b, a->acc, c);
+   nir_def *f;
+   if (bt == nir_type_float) {
+      f = nir_ffma(b, nir_fsub(b, v, acc), a->delta, acc);
+   } else {
+      /* Integer levels blend in float; an unblended level stays exact. */
+      nir_def *f0 = bt == nir_type_int ? nir_i2f32(b, acc) : nir_u2f32(b, acc);
+      nir_def *f1 = bt == nir_type_int ? nir_i2f32(b, v) : nir_u2f32(b, v);
+      f = nir_fround_even(b, nir_ffma(b, nir_fsub(b, f1, f0), a->delta, f0));
+      f = bt == nir_type_int ? nir_f2i32(b, f) : nir_f2u32(b, f);
+   }
+   return nir_bcsel(b, a->blend, f, v);
+}
+
+/* What the emulation does with the texels of a footprint. */
+struct xclipse_mm_mode {
+   nir_def *average; /* weighted average instead of a reduction, NULL if never */
+   nir_def *is_max;  /* MAX instead of MIN, NULL if the average is the only mode */
+};
+
+static nir_def *
+xclipse_mm_lerp(nir_builder *b, nir_def *x, nir_def *y, nir_def *t)
+{
+   return nir_ffma(b, nir_fsub(b, y, x), t, x);
+}
+
+/* One level of an emulated filter: gather the 2x2 bilinear footprint of each used
+ * component at view level `level`, the same for the whole wave (BASE_LEVEL of the T# moved there, as
+ * for the gather offset lowering), and average them or reduce those with a non-zero weight. Gather order is (i0,j1) (i1,j1)
  * (i1,j0) (i0,j0). Returns a vec4 f32 (unused components are zero).
  */
 static nir_def *
 xclipse_minmax_level(nir_builder *b, nir_tex_instr *tex, nir_def *desc, nir_def *samp, nir_def *level,
-                     nir_def *is_max, nir_component_mask_t used)
+                     const struct xclipse_mm_mode *mode, nir_component_mask_t used,
+                     const struct xclipse_mm_acc *acc)
 {
    int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    int off_idx = nir_tex_instr_src_index(tex, nir_tex_src_offset);
@@ -1144,7 +1209,8 @@ xclipse_minmax_level(nir_builder *b, nir_tex_instr *tex, nir_def *desc, nir_def 
       nir_ior(b, i0_zero, j0_zero),
    };
    const nir_alu_type bt = nir_alu_type_get_base_type(tex->dest_type);
-   nir_def *neutral = xclipse_mm_neutral(b, bt, is_max);
+   nir_def *neutral = mode->is_max ? xclipse_mm_neutral(b, bt, mode->is_max) : NULL;
+   nir_def *weight = mode->average ? nir_fmul_imm(b, q, 1.0 / 256.0) : NULL;
 
    nir_def *out[4];
    for (unsigned c = 0; c < 4; c++) {
@@ -1172,14 +1238,26 @@ xclipse_minmax_level(nir_builder *b, nir_tex_instr *tex, nir_def *desc, nir_def 
       nir_def_init(&g->instr, &g->def, 4, tex->def.bit_size);
       nir_builder_instr_insert(b, &g->instr);
 
-      nir_def *v[4];
+      nir_def *v[4], *avg = NULL, *red = NULL;
       for (unsigned k = 0; k < 4; k++)
-         v[k] = nir_bcsel(b, excl[k], neutral, xclipse_mm_to32(b, bt, nir_channel(b, &g->def, k)));
-      nir_def *mn = xclipse_mm_reduce(b, bt, false, xclipse_mm_reduce(b, bt, false, v[0], v[1]),
-                                      xclipse_mm_reduce(b, bt, false, v[2], v[3]));
-      nir_def *mx = xclipse_mm_reduce(b, bt, true, xclipse_mm_reduce(b, bt, true, v[0], v[1]),
-                                      xclipse_mm_reduce(b, bt, true, v[2], v[3]));
-      out[c] = nir_bcsel(b, is_max, mx, mn);
+         v[k] = xclipse_mm_to32(b, bt, nir_channel(b, &g->def, k));
+      if (mode->average && bt == nir_type_float) {
+         nir_def *fx = nir_channel(b, weight, 0);
+         avg = xclipse_mm_lerp(b, xclipse_mm_lerp(b, v[3], v[2], fx), xclipse_mm_lerp(b, v[0], v[1], fx),
+                               nir_channel(b, weight, 1));
+      }
+      if (mode->is_max) {
+         for (unsigned k = 0; k < 4; k++)
+            v[k] = nir_bcsel(b, excl[k], neutral, v[k]);
+         nir_def *mn = xclipse_mm_reduce(b, bt, false, xclipse_mm_reduce(b, bt, false, v[0], v[1]),
+                                         xclipse_mm_reduce(b, bt, false, v[2], v[3]));
+         nir_def *mx = xclipse_mm_reduce(b, bt, true, xclipse_mm_reduce(b, bt, true, v[0], v[1]),
+                                         xclipse_mm_reduce(b, bt, true, v[2], v[3]));
+         red = nir_bcsel(b, mode->is_max, mx, mn);
+      }
+      nir_def *r = avg && red ? nir_bcsel(b, mode->average, avg, red) : avg ? avg : red;
+      /* Right away: the results of the two levels never sit in registers together. */
+      out[c] = xclipse_mm_accumulate(b, bt, acc, c, r);
    }
    return nir_vec(b, out, 4);
 }
@@ -1190,7 +1268,8 @@ xclipse_minmax_level(nir_builder *b, nir_tex_instr *tex, nir_def *desc, nir_def 
  */
 static nir_def *
 xclipse_minmax_level_point(nir_builder *b, nir_tex_instr *tex, nir_def *desc, nir_def *psamp, nir_def *level,
-                           nir_def *is_max, nir_component_mask_t used)
+                           const struct xclipse_mm_mode *mode, nir_component_mask_t used,
+                           const struct xclipse_mm_acc *acc)
 {
    int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
    int off_idx = nir_tex_instr_src_index(tex, nir_tex_src_offset);
@@ -1216,16 +1295,23 @@ xclipse_minmax_level_point(nir_builder *b, nir_tex_instr *tex, nir_def *desc, ni
    nir_def *q = nir_fround_even(b, nir_fmul_imm(b, nir_fsub(b, t, fl), 256.0));
    nir_def *lod = nir_u2f32(b, level);
    const nir_alu_type bt = nir_alu_type_get_base_type(tex->dest_type);
-   nir_def *neutral = xclipse_mm_neutral(b, bt, is_max);
+   const bool average = mode->average && bt == nir_type_float;
+   nir_def *neutral = mode->is_max ? xclipse_mm_neutral(b, bt, mode->is_max) : NULL;
 
-   nir_def *acc_min[4], *acc_max[4];
+   nir_def *acc_min[4], *acc_max[4], *acc_avg[4];
    for (unsigned k = 0; k < (1u << n); k++) {
       nir_def *excl = nir_imm_false(b);
+      nir_def *weight = NULL;
       nir_def *tc[4];
       for (unsigned a = 0; a < n; a++) {
          const bool hi = (k >> a) & 1;
          nir_def *qa = nir_channel(b, q, a);
          excl = nir_ior(b, excl, nir_feq_imm(b, qa, hi ? 0.0 : 256.0));
+         if (average) {
+            nir_def *w = nir_fmul_imm(b, qa, 1.0 / 256.0);
+            w = hi ? w : nir_fsub_imm(b, 1.0, w);
+            weight = weight ? nir_fmul(b, weight, w) : w;
+         }
          nir_def *c = nir_fadd_imm(b, nir_channel(b, fl, a), hi ? 1.5 : 0.5);
          tc[a] = nir_bcsel(b, unnorm, c, nir_fdiv(b, c, nir_channel(b, size, a)));
       }
@@ -1254,15 +1340,26 @@ xclipse_minmax_level_point(nir_builder *b, nir_tex_instr *tex, nir_def *desc, ni
       for (unsigned c = 0; c < 4; c++) {
          if (!(used & BITFIELD_BIT(c)))
             continue;
-         nir_def *v = nir_bcsel(b, excl, neutral, xclipse_mm_to32(b, bt, nir_channel(b, &s->def, c)));
+         nir_def *v = xclipse_mm_to32(b, bt, nir_channel(b, &s->def, c));
+         if (average)
+            acc_avg[c] = k ? nir_ffma(b, v, weight, acc_avg[c]) : nir_fmul(b, v, weight);
+         if (!mode->is_max)
+            continue;
+         v = nir_bcsel(b, excl, neutral, v);
          acc_min[c] = k ? xclipse_mm_reduce(b, bt, false, acc_min[c], v) : v;
          acc_max[c] = k ? xclipse_mm_reduce(b, bt, true, acc_max[c], v) : v;
       }
    }
 
    nir_def *out[4];
-   for (unsigned c = 0; c < 4; c++)
-      out[c] = (used & BITFIELD_BIT(c)) ? nir_bcsel(b, is_max, acc_max[c], acc_min[c]) : nir_imm_int(b, 0);
+   for (unsigned c = 0; c < 4; c++) {
+      out[c] = nir_imm_int(b, 0);
+      if (!(used & BITFIELD_BIT(c)))
+         continue;
+      nir_def *red = mode->is_max ? nir_bcsel(b, mode->is_max, acc_max[c], acc_min[c]) : NULL;
+      nir_def *r = average && red ? nir_bcsel(b, mode->average, acc_avg[c], red) : average ? acc_avg[c] : red;
+      out[c] = xclipse_mm_accumulate(b, bt, acc, c, r);
+   }
    return nir_vec(b, out, 4);
 }
 
@@ -1271,13 +1368,13 @@ xclipse_minmax_level_point(nir_builder *b, nir_tex_instr *tex, nir_def *desc, ni
  * MIN/MAX samples from gathers. The sampler is read at run time behind a wave-uniform branch, so
  * a weighted-average sampler costs one scalar test. Point filters need no reduction and keep the
  * hardware result; compares and sparse samples are left alone.
+ *
+ * Every Xclipse also filters 16-bit UNORM/SNORM channels as nearest. The same code averages the
+ * footprint of those if the sampler asks for linear.
  */
 static bool
-xclipse_lower_minmax_instr(nir_builder *b, nir_instr *instr, void *data)
+xclipse_can_lower_filter(const nir_tex_instr *tex)
 {
-   if (instr->type != nir_instr_type_tex)
-      return false;
-   nir_tex_instr *tex = nir_instr_as_tex(instr);
    if (tex->op != nir_texop_tex && tex->op != nir_texop_txb && tex->op != nir_texop_txl && tex->op != nir_texop_txd)
       return false;
    if (tex->is_shadow || tex->is_sparse)
@@ -1297,26 +1394,96 @@ xclipse_lower_minmax_instr(nir_builder *b, nir_instr *instr, void *data)
        (ddx_idx < 0 || ddy_idx < 0 ||
         (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && tex->src[ddx_idx].src.ssa->num_components != 2)))
       return false;
+
+   return true;
+}
+
+/* Whether the sampler may have one of these bits. Only the bits of an immutable sampler are known. */
+static bool
+xclipse_sampler_may_have(const nir_tex_instr *tex, unsigned word, uint32_t bits)
+{
+   const int samp_idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle);
+   nir_scalar s = nir_scalar_resolved(tex->src[samp_idx].src.ssa, word);
+   return !nir_scalar_is_const(s) || (nir_scalar_as_uint(s) & bits);
+}
+
+#define XCLIPSE_SAMPLER_REDUCE (0x3u << 29)              /* word 0: FILTER_MODE */
+#define XCLIPSE_SAMPLER_LINEAR ((1u << 20) | (1u << 22)) /* word 2: linear XY_MAG_FILTER, XY_MIN_FILTER */
+
+static bool
+xclipse_can_lower_minmax(const nir_tex_instr *tex)
+{
+   return xclipse_can_lower_filter(tex) && xclipse_sampler_may_have(tex, 0, XCLIPSE_SAMPLER_REDUCE);
+}
+
+/* 3D textures have a pass of their own (radv_nir_lower_xclipse_filter.c). */
+static bool
+xclipse_can_lower_filter16(const nir_tex_instr *tex)
+{
+   return xclipse_can_lower_filter(tex) && tex->sampler_dim != GLSL_SAMPLER_DIM_3D &&
+          nir_alu_type_get_base_type(tex->dest_type) == nir_type_float &&
+          xclipse_sampler_may_have(tex, 2, XCLIPSE_SAMPLER_LINEAR);
+}
+
+/* Bit 0 of the result: the T# has 16-bit UNORM/SNORM channels. The other bits are garbage. */
+static nir_def *
+xclipse_is_format16(nir_builder *b, enum amd_gfx_level desc_gfx_level, nir_def *desc)
+{
+   static const enum pipe_format formats[] = {
+      PIPE_FORMAT_R16_UNORM,    PIPE_FORMAT_R16_SNORM,          PIPE_FORMAT_R16G16_UNORM,
+      PIPE_FORMAT_R16G16_SNORM, PIPE_FORMAT_R16G16B16A16_UNORM, PIPE_FORMAT_R16G16B16A16_SNORM,
+   };
+   const struct gfx10_format *table = ac_get_gfx10_format_table(desc_gfx_level);
+   nir_def *w1 = nir_channel(b, desc, 1);
+
+   uint64_t mask[2] = {0};
+   for (unsigned i = 0; i < ARRAY_SIZE(formats); i++) {
+      const unsigned img_format = table[formats[i]].img_format;
+      assert(img_format < 128);
+      mask[img_format / 64] |= 1ull << (img_format % 64);
+   }
+
+   /* The shift takes the low 6 bits of the format. Bit 6 picks the mask, bits 7 and 8 rule out the
+    * rest, ASTC 5x5 for one. */
+   nir_def *fmt = nir_ushr_imm(b, w1, 20);
+   nir_def *lut = nir_imm_int64(b, mask[0]);
+   if (mask[1])
+      lut = nir_bcsel(b, nir_test_mask(b, w1, 1u << 26), nir_imm_int64(b, mask[1]), lut);
+   nir_def *hit = nir_u2u32(b, nir_ushr(b, lut, fmt));
+   nir_def *miss = nir_ior(b, nir_ushr_imm(b, w1, 27), nir_ushr_imm(b, w1, 28));
+   if (!mask[1])
+      miss = nir_ior(b, miss, nir_ushr_imm(b, w1, 26));
+   return nir_iand(b, hit, nir_inot(b, miss));
+}
+
+/* Apply the reduction mode of the sampler, or the linear filter that a 16-bit format does not get from
+ * the hardware, to a texture instruction. This goes before the instruction,
+ * so that the emulation does not have to keep the hardware result in registers. The instruction itself
+ * only runs if some invocation keeps the hardware result. */
+static nir_def *
+xclipse_emit_filter(nir_builder *b, nir_tex_instr *tex, nir_component_mask_t used, bool minmax, bool filter16,
+                    enum amd_gfx_level desc_gfx_level)
+{
+   const int ddx_idx = nir_tex_instr_src_index(tex, nir_tex_src_ddx);
+   const int ddy_idx = nir_tex_instr_src_index(tex, nir_tex_src_ddy);
    const nir_alu_type bt = nir_alu_type_get_base_type(tex->dest_type);
-   nir_component_mask_t used = nir_def_components_read(&tex->def) & 0xf;
-   if (!used)
-      return false;
+   nir_def *desc = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_texture_handle)].src.ssa;
+   nir_def *samp = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle)].src.ssa;
 
-   nir_def *desc = tex->src[tex_idx].src.ssa;
-   nir_def *samp = tex->src[samp_idx].src.ssa;
-   nir_def *hw = &tex->def;
-
-   b->cursor = nir_after_instr(&tex->instr);
-   /* Park the existing uses on a copy: the result is a phi in a later block, which
-    * nir_def_rewrite_uses_after cannot order against the uses built below.
-    */
-   nir_def *uses = nir_mov(b, hw);
-   nir_def_rewrite_uses_after(hw, uses);
+   b->cursor = nir_before_instr(&tex->instr);
    nir_def *s0 = nir_channel(b, samp, 0);
    nir_def *filter_mode = nir_ubfe_imm(b, s0, 29, 2);
-   nir_def *reduce = nir_ine_imm(b, filter_mode, 0);
+   nir_def *reduce = minmax ? nir_ine_imm(b, filter_mode, 0) : NULL;
+   struct xclipse_mm_mode mode = {0};
+   if (filter16) {
+      mode.average = nir_iand(b, nir_ieq_imm(b, filter_mode, 0),
+                              nir_test_mask(b, xclipse_is_format16(b, desc_gfx_level, desc), 1));
+      reduce = reduce ? nir_ior(b, reduce, mode.average) : mode.average;
+   }
+   nir_def *undef = nir_undef(b, 4, 32);
+   nir_def *no = nir_imm_false(b);
    nir_push_if(b, nir_vote_any(b, 1, reduce));
-   nir_def *res;
+   nir_def *res, *need;
    {
       nir_def *s1 = nir_channel(b, samp, 1);
       nir_def *s2 = nir_channel(b, samp, 2);
@@ -1350,8 +1517,9 @@ xclipse_lower_minmax_instr(nir_builder *b, nir_instr *instr, void *data)
       /* Magnification at lambda <= 0; only a bilinear filter (1 or aniso 3) reduces texels. */
       nir_def *mag = nir_fge(b, zero, lambda);
       nir_def *xy = nir_bcsel(b, mag, nir_ubfe_imm(b, s2, 20, 2), nir_ubfe_imm(b, s2, 22, 2));
-      nir_def *need = nir_iand(b, reduce, nir_test_mask(b, xy, 1));
-      nir_def *is_max = nir_ieq_imm(b, filter_mode, 2);
+      need = nir_iand(b, reduce, nir_test_mask(b, xy, 1));
+      if (minmax)
+         mode.is_max = nir_ieq_imm(b, filter_mode, 2);
 
       nir_def *w3 = nir_channel(b, desc, 3);
       nir_def *nlev = nir_isub(b, nir_ubfe_imm(b, w3, 16, 4), nir_ubfe_imm(b, w3, 12, 4));
@@ -1380,43 +1548,403 @@ xclipse_lower_minmax_instr(nir_builder *b, nir_instr *instr, void *data)
          };
          gsamp = nir_vec(b, p, 4);
       }
-      nir_def *v0 = gather ? xclipse_minmax_level(b, tex, desc, gsamp, lvl0, is_max, used)
-                           : xclipse_minmax_level_point(b, tex, desc, gsamp, lvl0, is_max, used);
       nir_def *second = nir_iand(b, need, nir_flt(b, zero, delta));
-      nir_push_if(b, nir_vote_any(b, 1, second));
-      nir_def *v1;
-      {
-         nir_def *lvl1 = nir_imin(b, nir_iadd_imm(b, lvl0, 1), nlev);
-         v1 = gather ? xclipse_minmax_level(b, tex, desc, gsamp, lvl1, is_max, used)
-                     : xclipse_minmax_level_point(b, tex, desc, gsamp, lvl1, is_max, used);
-      }
-      nir_pop_if(b, NULL);
-      v1 = nir_if_phi(b, v1, v0);
-      nir_def *emu;
-      if (bt == nir_type_float) {
-         emu = nir_ffma(b, nir_fsub(b, v1, v0), delta, v0);
-      } else {
-         /* Integer levels blend in float; an unblended level stays exact. */
-         nir_def *f0 = bt == nir_type_int ? nir_i2f32(b, v0) : nir_u2f32(b, v0);
-         nir_def *f1 = bt == nir_type_int ? nir_i2f32(b, v1) : nir_u2f32(b, v1);
-         nir_def *f = nir_fround_even(b, nir_ffma(b, nir_fsub(b, f1, f0), delta, f0));
-         f = bt == nir_type_int ? nir_f2i32(b, f) : nir_f2u32(b, f);
-         emu = nir_bcsel(b, nir_feq_imm(b, delta, 0.0), v0, f);
-      }
 
-      nir_def *comp[NIR_MAX_VEC_COMPONENTS];
-      for (unsigned c = 0; c < tex->def.num_components; c++) {
-         comp[c] = nir_channel(b, hw, c);
-         if (c < 4 && (used & BITFIELD_BIT(c)))
-            comp[c] = nir_bcsel(b, need, nir_convert_to_bit_size(b, nir_channel(b, emu, c), bt, tex->def.bit_size),
-                                comp[c]);
+      /* The level of a gather goes into the T#, so each round of this loop handles the invocations that
+       * want the level of the first one. The second level of a mip-linear filter is another round. */
+      nir_def *level_reg = nir_decl_reg(b, 1, 32, 0);
+      nir_def *blend_reg = nir_decl_reg(b, 1, 1, 0);
+      nir_def *acc_reg = nir_decl_reg(b, 4, 32, 0);
+      nir_store_reg(b, lvl0, level_reg);
+      nir_store_reg(b, no, blend_reg);
+      nir_store_reg(b, undef, acc_reg);
+      nir_push_loop(b);
+      {
+         nir_def *level = nir_load_reg(b, level_reg);
+         if (gather) {
+            nir_def *first = nir_read_first_invocation(b, level);
+            nir_push_if(b, nir_ieq(b, first, level));
+            level = first;
+         }
+
+         const struct xclipse_mm_acc acc = {
+            .acc = nir_load_reg(b, acc_reg),
+            .blend = nir_load_reg(b, blend_reg),
+            .delta = delta,
+         };
+         nir_def *v = gather ? xclipse_minmax_level(b, tex, desc, gsamp, level, &mode, used, &acc)
+                             : xclipse_minmax_level_point(b, tex, desc, gsamp, level, &mode, used, &acc);
+         nir_store_reg(b, v, acc_reg);
+
+         nir_break_if(b, nir_ior(b, acc.blend, nir_inot(b, second)));
+         nir_store_reg(b, nir_imin(b, nir_iadd_imm(b, level, 1), nlev), level_reg);
+         nir_store_reg(b, nir_imm_true(b), blend_reg);
+
+         if (gather)
+            nir_pop_if(b, NULL);
       }
-      res = nir_vec(b, comp, tex->def.num_components);
+      nir_pop_loop(b, NULL);
+
+      res = nir_load_reg(b, acc_reg);
    }
    nir_pop_if(b, NULL);
-   res = nir_if_phi(b, res, hw);
-   nir_def_rewrite_uses(uses, res);
-   return true;
+   res = nir_if_phi(b, res, undef);
+   need = nir_if_phi(b, need, no);
+
+   nir_def *hw_undef = nir_undef(b, tex->def.num_components, tex->def.bit_size);
+   nir_push_if(b, nir_vote_any(b, 1, nir_inot(b, need)));
+   nir_instr_move(b->cursor, &tex->instr);
+   b->cursor = nir_after_instr(&tex->instr);
+   nir_pop_if(b, NULL);
+   nir_def *hw = nir_if_phi(b, &tex->def, hw_undef);
+
+   nir_def *comp[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < tex->def.num_components; c++) {
+      comp[c] = nir_channel(b, hw, c);
+      if (c < 4 && (used & BITFIELD_BIT(c)))
+         comp[c] = nir_bcsel(b, need, nir_convert_to_bit_size(b, nir_channel(b, res, c), bt, tex->def.bit_size),
+                             comp[c]);
+   }
+   res = nir_vec(b, comp, tex->def.num_components);
+   return res;
+}
+
+/* Whether the view minLod has to be applied to this instruction. */
+static bool
+xclipse_can_lower_view_min_lod(const nir_tex_instr *tex)
+{
+   switch (tex->op) {
+   case nir_texop_tex:
+   case nir_texop_txb:
+   case nir_texop_txd:
+   case nir_texop_txl:
+      break;
+   case nir_texop_txf:
+      if (tex->is_sparse)
+         return false;
+      break;
+   default:
+      return false;
+   }
+   if (tex->sampler_dim == GLSL_SAMPLER_DIM_BUF || tex->sampler_dim == GLSL_SAMPLER_DIM_MS ||
+       tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS || tex->sampler_dim == GLSL_SAMPLER_DIM_SUBPASS_MS)
+      return false;
+
+   const int tex_idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+   return tex_idx >= 0 && tex->src[tex_idx].src.ssa->num_components >= 8;
+}
+
+struct xclipse_emul_tex {
+   nir_tex_instr *tex;
+   nir_def *uses;
+   nir_def *res;
+   bool minmax;
+   bool filter16;
+   bool min_lod;
+};
+
+#define XCLIPSE_EMUL_MAX_TEX 16
+
+enum {
+   XCLIPSE_EMUL_EARLY,
+   XCLIPSE_EMUL_TEX,
+   XCLIPSE_EMUL_LATE,
+};
+
+static bool
+xclipse_emul_src_is_early(nir_src *src, void *data)
+{
+   nir_instr *parent = nir_def_instr(src->ssa);
+   return parent->block != data || parent->pass_flags == XCLIPSE_EMUL_EARLY;
+}
+
+static bool
+xclipse_emul_can_hoist(nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_alu:
+   case nir_instr_type_deref:
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+   case nir_instr_type_tex:
+      return true;
+   case nir_instr_type_intrinsic:
+      return nir_intrinsic_can_reorder(nir_instr_as_intrinsic(instr));
+   default:
+      return false;
+   }
+}
+
+/* Texture instructions stay above these. */
+static bool
+xclipse_emul_ends_group(nir_instr *instr)
+{
+   if (instr->type == nir_instr_type_jump || instr->type == nir_instr_type_call)
+      return true;
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_demote:
+   case nir_intrinsic_demote_if:
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_terminate_if:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static nir_def *
+xclipse_emul_or_channel(nir_builder *b, nir_def *acc, nir_def *vec, unsigned c)
+{
+   nir_def *v = nir_channel(b, vec, c);
+   return acc ? nir_ior(b, acc, v) : v;
+}
+
+struct xclipse_reload {
+   nir_def *old_def[16];
+   nir_def *new_def[16];
+   unsigned num;
+};
+
+/* Load a descriptor again at the cursor, so that the first copy does not have to stay in registers up
+ * to code that rarely runs. The new load is not marked as reorderable: CSE would undo this. Returns the
+ * same value if it does not come from a descriptor load. */
+static nir_def *
+xclipse_reload_desc(nir_builder *b, struct xclipse_reload *map, nir_def *def)
+{
+   for (unsigned i = 0; i < map->num; i++) {
+      if (map->old_def[i] == def)
+         return map->new_def[i];
+   }
+
+   nir_instr *instr = nir_def_instr(def);
+   nir_def *res = def;
+
+   if (instr->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+      if (load->intrinsic == nir_intrinsic_load_global && (nir_intrinsic_access(load) & ACCESS_SMEM_AMD)) {
+         load = nir_instr_as_intrinsic(nir_instr_clone(b->shader, instr));
+         nir_intrinsic_set_access(load, nir_intrinsic_access(load) & ~ACCESS_CAN_REORDER);
+         nir_builder_instr_insert(b, &load->instr);
+         res = &load->def;
+      }
+   } else if (instr->type == nir_instr_type_alu) {
+      const nir_alu_instr *alu = nir_instr_as_alu(instr);
+      const unsigned num_srcs = nir_op_infos[alu->op].num_inputs;
+      nir_def *srcs[NIR_ALU_MAX_INPUTS];
+      bool changed = false;
+
+      for (unsigned i = 0; i < num_srcs; i++) {
+         srcs[i] = xclipse_reload_desc(b, map, alu->src[i].src.ssa);
+         changed |= srcs[i] != alu->src[i].src.ssa;
+      }
+
+      if (changed) {
+         nir_alu_instr *clone = nir_instr_as_alu(nir_instr_clone(b->shader, instr));
+         nir_builder_instr_insert(b, &clone->instr);
+         for (unsigned i = 0; i < num_srcs; i++)
+            nir_src_rewrite(&clone->src[i].src, srcs[i]);
+         res = &clone->def;
+      }
+   }
+
+   if (map->num < ARRAY_SIZE(map->old_def)) {
+      map->old_def[map->num] = def;
+      map->new_def[map->num++] = res;
+   }
+   return res;
+}
+
+/* Handle the first group of texture instructions of a block. Returns the block with the rest of the
+ * instructions, or NULL if there was nothing to do. */
+static nir_block *
+xclipse_lower_tex_emul_block(nir_builder *b, nir_block *block, const lower_descriptors_state *state)
+{
+   struct xclipse_emul_tex group[XCLIPSE_EMUL_MAX_TEX];
+   unsigned num_tex = 0, num_components = 0;
+   nir_instr *last_early = NULL;
+   bool closed = false;
+
+   nir_foreach_instr_safe (instr, block) {
+      if (instr->type == nir_instr_type_phi) {
+         instr->pass_flags = XCLIPSE_EMUL_EARLY;
+         continue;
+      }
+
+      struct xclipse_emul_tex t = {0};
+      if (!closed && instr->type == nir_instr_type_tex) {
+         t.tex = nir_instr_as_tex(instr);
+         t.minmax = state->xclipse_minmax_emul && xclipse_can_lower_minmax(t.tex);
+         t.filter16 = state->xclipse_filter16 && xclipse_can_lower_filter16(t.tex);
+         t.min_lod = state->xclipse_minlod_emul && xclipse_can_lower_view_min_lod(t.tex);
+         if (nir_def_is_unused(&t.tex->def))
+            t.minmax = t.filter16 = t.min_lod = false;
+      }
+      const bool is_emul = t.minmax || t.filter16 || t.min_lod;
+
+      if (!num_tex && !is_emul) {
+         instr->pass_flags = XCLIPSE_EMUL_EARLY;
+         continue;
+      }
+
+      closed |= xclipse_emul_ends_group(instr);
+      if (closed || !xclipse_emul_can_hoist(instr) || !nir_foreach_src(instr, xclipse_emul_src_is_early, block)) {
+         instr->pass_flags = XCLIPSE_EMUL_LATE;
+         continue;
+      }
+
+      /* Do not keep too many results live. */
+      if (is_emul && num_tex &&
+          (num_tex == XCLIPSE_EMUL_MAX_TEX || num_components + t.tex->def.num_components > 48)) {
+         closed = true;
+         instr->pass_flags = XCLIPSE_EMUL_LATE;
+         continue;
+      }
+
+      if (last_early)
+         nir_instr_move(nir_after_instr(last_early), instr);
+      last_early = instr;
+
+      if (is_emul) {
+         instr->pass_flags = XCLIPSE_EMUL_TEX;
+         num_components += t.tex->def.num_components;
+         group[num_tex++] = t;
+      } else {
+         instr->pass_flags = XCLIPSE_EMUL_EARLY;
+      }
+   }
+
+   if (!num_tex)
+      return NULL;
+
+   b->cursor = nir_after_instr(last_early);
+
+   /* Park the uses on copies: the results are phis in a later block. */
+   for (unsigned i = 0; i < num_tex; i++) {
+      group[i].uses = nir_mov(b, &group[i].tex->def);
+      nir_def_rewrite_uses_after(&group[i].tex->def, group[i].uses);
+   }
+
+   /* One test for all of them. The descriptors rarely need the emulation, and a branch after each
+    * instruction would split the clauses and stop the scheduler. */
+   nir_def *s0 = NULL, *s2 = NULL, *format16 = NULL, *w5 = NULL, *w6 = NULL;
+   for (unsigned i = 0; i < num_tex; i++) {
+      const nir_tex_instr *tex = group[i].tex;
+
+      if (group[i].filter16) {
+         nir_def *image = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_texture_handle)].src.ssa;
+         nir_def *sampler = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle)].src.ssa;
+         bool same_image = false, same_sampler = false;
+         for (unsigned j = 0; j < i; j++) {
+            const nir_tex_instr *prev = group[j].tex;
+            if (!group[j].filter16)
+               continue;
+            same_image |= prev->src[nir_tex_instr_src_index(prev, nir_tex_src_texture_handle)].src.ssa == image;
+            same_sampler |= prev->src[nir_tex_instr_src_index(prev, nir_tex_src_sampler_handle)].src.ssa == sampler;
+         }
+         if (!same_image) {
+            nir_def *hit = xclipse_is_format16(b, state->desc_gfx_level, image);
+            format16 = format16 ? nir_ior(b, format16, hit) : hit;
+         }
+         if (!same_sampler)
+            s2 = xclipse_emul_or_channel(b, s2, sampler, 2);
+      }
+      if (group[i].minmax)
+         s0 = xclipse_emul_or_channel(b, s0, tex->src[nir_tex_instr_src_index(tex, nir_tex_src_sampler_handle)].src.ssa, 0);
+      if (group[i].min_lod) {
+         nir_def *image = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_texture_handle)].src.ssa;
+         w5 = xclipse_emul_or_channel(b, w5, image, 5);
+         w6 = xclipse_emul_or_channel(b, w6, image, 6);
+      }
+   }
+
+   nir_def *bits = s0 ? nir_iand_imm(b, s0, XCLIPSE_SAMPLER_REDUCE) : NULL;
+   if (s2) {
+      /* Any 16-bit image and any linear sampler: the emulation looks at each pair. */
+      nir_def *linear = nir_ior(b, nir_ushr_imm(b, s2, 20), nir_ushr_imm(b, s2, 22));
+      nir_def *filter_bits = nir_iand_imm(b, nir_iand(b, format16, linear), 1);
+      bits = bits ? nir_ior(b, bits, filter_bits) : filter_bits;
+   }
+   if (w5) {
+      nir_def *min_lod_bits = nir_ior(b, nir_iand_imm(b, w5, 0x1fu << 27), nir_iand_imm(b, w6, 0x7f));
+      bits = bits ? nir_ior(b, bits, min_lod_bits) : min_lod_bits;
+   }
+
+   nir_push_if(b, nir_vote_any(b, 1, nir_ine_imm(b, bits, 0)));
+   for (unsigned i = 0; i < num_tex; i++) {
+      nir_tex_instr *tex = group[i].tex;
+      const nir_component_mask_t used = nir_def_components_read(group[i].uses) & 0xf;
+
+      /* Sample again: with the results of the group dead in here, this block, which rarely runs, does
+       * not raise the register demand of the shader. The flag, which nothing reads, keeps CSE from
+       * merging the two. */
+      tex = nir_instr_as_tex(nir_instr_clone(b->shader, &tex->instr));
+      tex->backend_flags = 1;
+      nir_builder_instr_insert(b, &tex->instr);
+
+      b->cursor = nir_before_instr(&tex->instr);
+      struct xclipse_reload reload = {0};
+      for (unsigned s = 0; s < tex->num_srcs; s++) {
+         if (tex->src[s].src_type == nir_tex_src_texture_handle || tex->src[s].src_type == nir_tex_src_sampler_handle)
+            nir_src_rewrite(&tex->src[s].src, xclipse_reload_desc(b, &reload, tex->src[s].src.ssa));
+      }
+      b->cursor = nir_after_instr(&tex->instr);
+      group[i].res = &tex->def;
+
+      if (group[i].min_lod) {
+         nir_def *image = tex->src[nir_tex_instr_src_index(tex, nir_tex_src_texture_handle)].src.ssa;
+
+         group[i].res = nir_mov(b, &tex->def);
+         b->cursor = nir_before_instr(&tex->instr);
+         xclipse_apply_view_min_lod(b, tex, image);
+         xclipse_lower_min_lod_instr(b, &tex->instr, NULL);
+         b->cursor = nir_after_instr(nir_def_instr(group[i].res));
+      }
+
+      if ((group[i].minmax || group[i].filter16) && used) {
+         if (group[i].min_lod)
+            nir_instr_remove(nir_def_instr(group[i].res));
+         group[i].res =
+            xclipse_emit_filter(b, tex, used, group[i].minmax, group[i].filter16, state->desc_gfx_level);
+      }
+   }
+   nir_pop_if(b, NULL);
+
+   for (unsigned i = 0; i < num_tex; i++)
+      group[i].res = nir_if_phi(b, group[i].res, &group[i].tex->def);
+
+   nir_block *rest = nir_cursor_current_block(b->cursor);
+   for (unsigned i = 0; i < num_tex; i++)
+      nir_def_rewrite_uses(group[i].uses, group[i].res);
+
+   return rest;
+}
+
+/* Emulate the view minLod, the sampler reduction modes and the linear filters that the hardware ignores. */
+static bool
+xclipse_lower_tex_emul(nir_shader *shader, const lower_descriptors_state *state)
+{
+   bool progress = false;
+
+   nir_foreach_function_impl (impl, shader) {
+      nir_builder b = nir_builder_create(impl);
+      bool impl_progress = false;
+
+      nir_foreach_block_safe (block, impl) {
+         nir_block *rest = block;
+         while ((rest = xclipse_lower_tex_emul_block(&b, rest, state)))
+            impl_progress = true;
+      }
+
+      progress |= nir_progress(impl_progress, impl, nir_metadata_none);
+   }
+
+   if (progress)
+      NIR_PASS(_, shader, nir_lower_reg_intrinsics_to_ssa);
+
+   return progress;
 }
 
 bool
@@ -1444,6 +1972,7 @@ radv_nir_lower_descriptors(nir_shader *shader, const struct radv_compiler_info *
       .gfx11_gather_offset = (compiler_info->hw.gfx11_isa || compiler_info->ac->gfx_level >= GFX11) &&
                              !(ac_xclipse_kill() & AC_XCLIPSE_KILL_GATHER_OFF),
       .xclipse_minmax_emul = compiler_info->key.xclipse_minmax_emul,
+      .xclipse_filter16 = compiler_info->key.xclipse_filter16,
       .args = &stage->args,
       .info = &stage->info,
       .layout = &stage->layout,
@@ -1460,8 +1989,8 @@ radv_nir_lower_descriptors(nir_shader *shader, const struct radv_compiler_info *
       progress |= nir_shader_instructions_pass(shader, xclipse_lower_min_lod_instr, nir_metadata_none, NULL);
    if (state.gfx11_gather_offset)
       progress |= nir_shader_instructions_pass(shader, lower_gfx11_gather_offset_instr, nir_metadata_none, NULL);
-   if (state.xclipse_minmax_emul)
-      progress |= nir_shader_instructions_pass(shader, xclipse_lower_minmax_instr, nir_metadata_none, NULL);
+   if (state.xclipse_minmax_emul || state.xclipse_filter16 || state.xclipse_minlod_emul)
+      progress |= xclipse_lower_tex_emul(shader, &state);
 
    return progress;
 }

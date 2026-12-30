@@ -238,6 +238,7 @@ radv_shader_layout_init(const struct radv_pipeline_layout *pipeline_layout, mesa
       layout->set[i].dynamic_offset_start = pipeline_layout->set[i].dynamic_offset_start;
    }
 
+   layout->dynamic_offset_count = pipeline_layout->dynamic_offset_count;
    layout->use_dynamic_descriptors = pipeline_layout->dynamic_offset_count &&
                                      (pipeline_layout->dynamic_shader_stages & mesa_to_vk_shader_stage(stage));
    layout->independent_sets = pipeline_layout->independent_sets;
@@ -384,6 +385,71 @@ radv_nir_lower_xclipse_float_atomics(nir_shader *nir)
    return true;
 }
 
+/* True if def is computed only from shader arguments and constants (depth-limited). */
+static bool
+radv_def_from_args_and_consts(nir_def *def, unsigned depth)
+{
+   nir_instr *instr = nir_def_instr(def);
+   if (depth > 8)
+      return false;
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+      return true;
+   case nir_instr_type_alu: {
+      nir_alu_instr *alu = nir_instr_as_alu(instr);
+      for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+         if (!radv_def_from_args_and_consts(alu->src[i].src.ssa, depth + 1))
+            return false;
+      }
+      return true;
+   }
+   case nir_instr_type_intrinsic:
+      return nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_load_scalar_arg_amd;
+   default:
+      return false;
+   }
+}
+
+/* LICM filter (Xclipse): also hoist from blocks that do not dominate the loop exit, but only
+ * instructions that are safe to run speculatively: ALU, shader arguments, loads already flagged
+ * speculatable, and SMEM descriptor loads whose address is a shader argument plus constants. A
+ * statically used set must be bound (VUID-vkCmdDraw-None-08600), so such a load stays inside set
+ * memory even when the loop runs zero times; loads with a dynamic index are left alone. This takes
+ * descriptor loads (and their address math) out of loops whose body follows the exit test, where
+ * NULL-filter LICM leaves an s_load + s_waitcnt in every iteration. */
+static bool
+radv_licm_speculate_filter(nir_instr *instr, nir_loop *loop, bool dominates_exit)
+{
+   if (dominates_exit)
+      return true;
+
+   switch (instr->type) {
+   case nir_instr_type_load_const:
+   case nir_instr_type_undef:
+   case nir_instr_type_alu:
+      return true;
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
+      switch (intrin->intrinsic) {
+      case nir_intrinsic_load_scalar_arg_amd:
+      case nir_intrinsic_load_vector_arg_amd:
+         return true;
+      case nir_intrinsic_load_global: {
+         const enum gl_access_qualifier smem = ACCESS_SMEM_AMD | ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
+         if ((nir_intrinsic_access(intrin) & smem) == smem &&
+             radv_def_from_args_and_consts(intrin->src[0].ssa, 0))
+            return true;
+         FALLTHROUGH;
+      }
+      default:
+         return nir_intrinsic_has_access(intrin) && (nir_intrinsic_access(intrin) & ACCESS_CAN_SPECULATE);
+      }
+   }
+   default:
+      return false;
+   }
+}
+
 void
 radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struct radv_graphics_state_key *gfx_state,
                      struct radv_shader_stage *stage)
@@ -399,6 +465,9 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
 
    /* Wave and workgroup size should already be filled. */
    assert(stage->info.wave_size && stage->info.workgroup_size);
+
+   if (!stage->key.optimisations_disabled)
+      radv_compact_nir(stage->nir);
 
    if (stage->stage == MESA_SHADER_FRAGMENT) {
       if (!stage->key.optimisations_disabled) {
@@ -477,8 +546,16 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
       }
    }
 
+   const unsigned scatter_waves = stage->stage == MESA_SHADER_FRAGMENT  ? compiler_info->key.xclipse_scatter_waves
+                                  : stage->stage == MESA_SHADER_COMPUTE ? compiler_info->key.xclipse_scatter_waves_cs
+                                                                        : 0;
+   if (scatter_waves && stage->info.wave_size == 64 && !stage->key.optimisations_disabled)
+      stage->info.max_waves = radv_nir_scattered_reads_waves(stage->nir, scatter_waves,
+                                                             compiler_info->key.xclipse_scatter_fixed);
+
    progress = false;
-   NIR_PASS(progress, stage->nir, ac_nir_lower_mem_access_bit_sizes, gfx_level, use_llvm);
+   NIR_PASS(progress, stage->nir, ac_nir_lower_mem_access_bit_sizes_lds, gfx_level, use_llvm,
+            compiler_info->key.xclipse_lds128 ? 16 : 8);
    if (progress)
       constant_fold_for_push_const = true;
 
@@ -524,7 +601,21 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
    nir_move_options sink_opts = nir_move_const_undef | nir_move_copies | nir_dont_move_byte_word_vecs;
 
    if (!stage->key.optimisations_disabled) {
-      NIR_PASS(_, stage->nir, nir_opt_licm, NULL);
+      NIR_PASS(_, stage->nir, nir_opt_licm,
+               compiler_info->key.xclipse_licm_spec ? radv_licm_speculate_filter : NULL);
+
+      /* After LICM: the unroll wants the loop limit and step hoisted out of the header, and the
+       * copies then do not repeat invariant work. */
+      bool unrolled = false;
+      if (compiler_info->key.xclipse_runroll)
+         NIR_PASS(unrolled, stage->nir, radv_nir_opt_xclipse_runtime_unroll, 4, 96,
+                  compiler_info->key.xclipse_runroll_nostream);
+      if (unrolled) {
+         NIR_PASS(_, stage->nir, nir_opt_copy_prop);
+         NIR_PASS(_, stage->nir, nir_opt_constant_folding);
+         NIR_PASS(_, stage->nir, nir_opt_cse);
+         NIR_PASS(_, stage->nir, nir_opt_dce);
+      }
 
       if (stage->stage == MESA_SHADER_VERTEX) {
          /* Always load all VS inputs at the top to eliminate needless VMEM->s_wait->VMEM sequences.
@@ -634,10 +725,16 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
 
    NIR_PASS(_, stage->nir, nir_opt_idiv_const, 8);
 
-   NIR_PASS(_, stage->nir, nir_lower_idiv,
+   bool idiv_lowered = false;
+   NIR_PASS(idiv_lowered, stage->nir, nir_lower_idiv,
             &(nir_lower_idiv_options){
                .allow_fp16 = gfx_level >= GFX9,
+               .fp32_digits = !use_llvm,
             });
+   /* The reciprocal of a divisor which is constant in the loop. */
+   if (idiv_lowered && !stage->key.optimisations_disabled)
+      NIR_PASS(_, stage->nir, nir_opt_licm,
+               compiler_info->key.xclipse_licm_spec ? radv_licm_speculate_filter : NULL);
 
    NIR_PASS(
       _, stage->nir, ac_nir_lower_intrinsics_to_args, &stage->args.ac,
@@ -648,7 +745,8 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
          .wave_size = stage->info.wave_size,
          .workgroup_size = stage->info.workgroup_size,
          .use_llvm = use_llvm,
-         .load_grid_size_from_user_sgpr = compiler_info->key.load_grid_size_from_user_sgpr,
+         .load_grid_size_from_user_sgpr =
+            compiler_info->key.load_grid_size_from_user_sgpr || stage->stage == MESA_SHADER_TASK,
       });
    NIR_PASS(_, stage->nir, radv_nir_lower_abi, gfx_level, stage, gfx_state, compiler_info->hw.address32_hi);
 
@@ -662,7 +760,8 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
       NIR_PASS(_, stage->nir, nir_opt_shrink_vectors, true);
 
       NIR_PASS(_, stage->nir, ac_nir_flag_smem_for_loads, gfx_level, use_llvm);
-      NIR_PASS(_, stage->nir, ac_nir_lower_mem_access_bit_sizes, gfx_level, use_llvm);
+      NIR_PASS(_, stage->nir, ac_nir_lower_mem_access_bit_sizes_lds, gfx_level, use_llvm,
+            compiler_info->key.xclipse_lds128 ? 16 : 8);
 
       nir_load_store_vectorize_options late_vectorize_opts = {
          .modes =
@@ -676,7 +775,8 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
       NIR_PASS(_, stage->nir, nir_opt_load_store_vectorize, &late_vectorize_opts);
    }
 
-   NIR_PASS(_, stage->nir, ac_nir_lower_mem_access_bit_sizes, gfx_level, use_llvm);
+   NIR_PASS(_, stage->nir, ac_nir_lower_mem_access_bit_sizes_lds, gfx_level, use_llvm,
+            compiler_info->key.xclipse_lds128 ? 16 : 8);
    NIR_PASS(_, stage->nir, ac_nir_lower_global_access, gfx_level);
    NIR_PASS(_, stage->nir, nir_lower_int64);
 
@@ -686,6 +786,9 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
    if (compiler_info->key.mitigate_smem_oob)
       NIR_PASS(_, stage->nir, ac_nir_fixup_mem_access_gfx6, &stage->args.ac, 4096, true, true);
 
+   /* Necessary to clean up code created by radv_nir_opt_tid_function's opt_alu_of_shuffle_lohi_to_xor() */
+   NIR_PASS(_, stage->nir, nir_opt_algebraic_sorts);
+
    bool opt_intrinsics = false;
    if (gfx_level >= GFX11)
       NIR_PASS(opt_intrinsics, stage->nir, ac_nir_opt_flip_if_for_mem_loads);
@@ -693,6 +796,9 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
       NIR_PASS(_, stage->nir, nir_opt_intrinsics);
 
    NIR_PASS(_, stage->nir, nir_opt_uub, &(nir_opt_uub_options){0});
+
+   if (!stage->key.optimisations_disabled)
+      radv_compact_nir(stage->nir);
 
    radv_optimize_nir_algebraic(
       stage->nir, io_to_mem || lowered_ngg || stage->stage == MESA_SHADER_COMPUTE || stage->stage == MESA_SHADER_TASK,
@@ -1227,6 +1333,56 @@ vk_shader_module_finish(void *_module)
    vk_object_base_finish(&module->base);
 }
 
+static VkSamplerCreateInfo *
+radv_copy_sampler_create_info(const VkSamplerCreateInfo *sampler, void *mem_ctx)
+{
+   VkSamplerCreateInfo *new_sampler;
+
+   new_sampler = ralloc_size(mem_ctx, sizeof(VkSamplerCreateInfo));
+   if (!new_sampler)
+      return NULL;
+
+   memcpy(new_sampler, sampler, sizeof(*sampler));
+   new_sampler->pNext = NULL;
+
+   vk_foreach_struct_const (sType, ext, sampler->pNext) {
+      size_t size = 0;
+
+      switch (sType) {
+      case VK_STRUCTURE_TYPE_SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT:
+         size = sizeof(VkSamplerBorderColorComponentMappingCreateInfoEXT);
+         break;
+      case VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT:
+         size = sizeof(VkSamplerCustomBorderColorCreateInfoEXT);
+         break;
+      case VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO:
+         size = sizeof(VkSamplerReductionModeCreateInfo);
+         break;
+      case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO:
+         size = sizeof(VkSamplerYcbcrConversionInfo);
+         break;
+      case VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_INDEX_CREATE_INFO_EXT:
+         size = sizeof(VkSamplerCustomBorderColorIndexCreateInfoEXT);
+         break;
+      default:
+         break;
+      }
+
+      if (!size)
+         continue;
+
+      VkBaseOutStructure *new_ext = ralloc_size(mem_ctx, size);
+      if (!new_ext)
+         return NULL;
+
+      memcpy(new_ext, ext, size);
+      new_ext->pNext = (VkBaseOutStructure *)new_sampler->pNext;
+      new_sampler->pNext = new_ext;
+   }
+
+   return new_sampler;
+}
+
 VkShaderDescriptorSetAndBindingMappingInfoEXT *
 radv_copy_descriptor_heap_mapping_info(const VkShaderDescriptorSetAndBindingMappingInfoEXT *mapping, void *mem_ctx)
 {
@@ -1244,7 +1400,41 @@ radv_copy_descriptor_heap_mapping_info(const VkShaderDescriptorSetAndBindingMapp
    if (!new_mapping->pMappings)
       return NULL;
 
-   memcpy((void *)new_mapping->pMappings, mapping->pMappings, mappings_size);
+   VkDescriptorSetAndBindingMappingEXT *new_mappings = (void *)new_mapping->pMappings;
+
+   memcpy(new_mappings, mapping->pMappings, mappings_size);
+
+   for (uint32_t i = 0; i < mapping->mappingCount; i++) {
+#define COPY_EMBEDDED_SAMPLER(field)                                                                                   \
+   if (new_mappings[i].sourceData.field.pEmbeddedSampler) {                                                            \
+      new_mappings[i].sourceData.field.pEmbeddedSampler =                                                              \
+         radv_copy_sampler_create_info(new_mappings[i].sourceData.field.pEmbeddedSampler, mem_ctx);                    \
+      if (!new_mappings[i].sourceData.field.pEmbeddedSampler)                                                          \
+         return NULL;                                                                                                  \
+   }
+
+      switch (new_mappings[i].source) {
+      case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_CONSTANT_OFFSET_EXT:
+         COPY_EMBEDDED_SAMPLER(constantOffset);
+         break;
+      case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_PUSH_INDEX_EXT:
+         COPY_EMBEDDED_SAMPLER(pushIndex);
+         break;
+      case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_INDIRECT_INDEX_EXT:
+         COPY_EMBEDDED_SAMPLER(indirectIndex);
+         break;
+      case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_INDIRECT_INDEX_ARRAY_EXT:
+         COPY_EMBEDDED_SAMPLER(indirectIndexArray);
+         break;
+      case VK_DESCRIPTOR_MAPPING_SOURCE_HEAP_WITH_SHADER_RECORD_INDEX_EXT:
+         COPY_EMBEDDED_SAMPLER(shaderRecordIndex);
+         break;
+      default:
+         break;
+      }
+
+#undef COPY_EMBEDDED_SAMPLER
+   }
 
    return new_mapping;
 }

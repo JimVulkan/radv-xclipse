@@ -1775,7 +1775,8 @@ radv_meta_nir_build_xclipse_mesh_tasks_cs(void)
    nir_def *z = nir_channel(&b, grid, 2);
    nir_def *draw = nir_vec4(&b, nir_imul(&b, nir_imul(&b, x, y), z), nir_imm_int(&b, 1),
                             nir_ior(&b, x, nir_ishl_imm(&b, y, 16)), z);
-   nir_def *dispatch = nir_vec4(&b, x, y, z, nir_imm_int(&b, 0));
+   /* The last word tells the CP whether the draw is within the count. */
+   nir_def *dispatch = nir_vec4(&b, x, y, z, nir_b2i32(&b, nir_ult(&b, id, count)));
 
    nir_build_store_global(&b, nir_bcsel(&b, nir_ine_imm(&b, task, 0), dispatch, draw),
                           nir_iadd(&b, dst_addr, nir_u2u64(&b, nir_imul_imm(&b, id, 16))), .align_mul = 4);

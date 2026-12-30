@@ -169,7 +169,12 @@ nir_opt_ray_queries(nir_shader *shader)
  *    2. With loops, we can underestimate the range because the state may
  *       have to be preserved for multiple iterations.
  *
- *       SOLUTION: Track parent loops.
+ *       SOLUTION: Track the loops that contain a part of the range but not
+ *                 its rq_initialize, only those carry the state over to the
+ *                 next iteration. A range that lies in one iteration as a
+ *                 whole is started again by its rq_initialize, which
+ *                 dominates all of its uses, so two such ranges can be
+ *                 merged even if they share the loop (path tracers).
  *
  * 4. Try to rewrite the variables. For that, we iterate over every ray query
  *    and try to move its ranges to the preceding ray queries.
@@ -182,7 +187,10 @@ struct rq_range {
    uint32_t last;
 
    struct util_dynarray instrs;
+   /* All loops around the instructions of the range. */
    struct set *loops;
+   /* The ones that do not contain the rq_initialize. */
+   struct set *open_loops;
 };
 
 #define RQ_NEW_INDEX_NONE 0xFFFFFFFF
@@ -197,17 +205,14 @@ count_ranges(struct nir_builder *b, nir_intrinsic_instr *intrinsic,
    return false;
 }
 
-static nir_cf_node *
-get_parent_loop(nir_cf_node *node)
+static bool
+cf_node_contains(const nir_cf_node *outer, const nir_cf_node *node)
 {
-   nir_cf_node *result = NULL;
-   while (node) {
-      if (node->type == nir_cf_node_loop)
-         result = node;
-
-      node = node->parent;
+   for (; node; node = node->parent) {
+      if (node == outer)
+         return true;
    }
-   return result;
+   return false;
 }
 
 bool
@@ -269,8 +274,6 @@ nir_opt_ray_query_ranges(nir_shader *shader)
    uint32_t target_index = 0;
 
    nir_foreach_block(block, impl) {
-      nir_cf_node *parent_loop = get_parent_loop(&block->cf_node);
-
       nir_foreach_instr(instr, block) {
          if (instr->type != nir_instr_type_intrinsic)
             continue;
@@ -294,6 +297,7 @@ nir_opt_ray_query_ranges(nir_shader *shader)
             ranges[target_index].last = instr->index;
             util_dynarray_init(&ranges[target_index].instrs, mem_ctx);
             ranges[target_index].loops = _mesa_pointer_set_create(mem_ctx);
+            ranges[target_index].open_loops = _mesa_pointer_set_create(mem_ctx);
 
             target_index++;
          }
@@ -348,8 +352,15 @@ nir_opt_ray_query_ranges(nir_shader *shader)
 
          util_dynarray_append(&range->instrs, instr);
 
-         if (parent_loop)
-            _mesa_set_add(range->loops, parent_loop);
+         nir_instr *init = *util_dynarray_element(&range->instrs, nir_instr *, 0);
+         for (nir_cf_node *node = block->cf_node.parent; node; node = node->parent) {
+            if (node->type != nir_cf_node_loop)
+               continue;
+
+            _mesa_set_add(range->loops, node);
+            if (!cf_node_contains(node, &init->block->cf_node))
+               _mesa_set_add(range->open_loops, node);
+         }
       }
    }
 
@@ -380,8 +391,10 @@ nir_opt_ray_query_ranges(nir_shader *shader)
                   break;
                }
 
-               if (_mesa_set_intersects(ranges[dom_range_index].loops,
-                                        ranges[range_index].loops)) {
+               if (_mesa_set_intersects(ranges[dom_range_index].open_loops,
+                                        ranges[range_index].loops) ||
+                   _mesa_set_intersects(ranges[dom_range_index].loops,
+                                        ranges[range_index].open_loops)) {
                   collides = true;
                   break;
                }

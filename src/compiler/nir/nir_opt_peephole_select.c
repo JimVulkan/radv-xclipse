@@ -538,6 +538,9 @@ nir_opt_peephole_select_block(nir_block *block, nir_shader *shader,
        nir_if_last_else_block(if_stmt) != else_block)
       return false;
 
+   if (if_stmt->control == nir_selection_control_rarely_true)
+      return false;
+
    nir_opt_peephole_select_options if_options = get_options_for_if(if_stmt, options);
 
    /* ... and those blocks must only contain "allowed" instructions. */

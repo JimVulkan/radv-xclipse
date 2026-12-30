@@ -493,10 +493,87 @@ lower_isign64(nir_builder *b, nir_def *x)
    return nir_pack_64_2x32_split(b, res_lo, res_hi);
 }
 
+/* The value rounded to a float, off by less than 2 ulp. */
+static nir_def *
+u64_to_f32(nir_builder *b, nir_def *x)
+{
+   nir_def *lo = nir_u2f32(b, nir_unpack_64_2x32_split_x(b, x));
+   nir_def *hi = nir_u2f32(b, nir_unpack_64_2x32_split_y(b, x));
+   return nir_ffma(b, hi, nir_imm_float(b, 4294967296.0f), lo);
+}
+
+/* r - q * d * 2^32 */
+static nir_def *
+sub_mul_high_word(nir_builder *b, nir_def *r, nir_def *q, nir_def *d)
+{
+   nir_def *r_hi = nir_unpack_64_2x32_split_y(b, r);
+   r_hi = nir_isub(b, r_hi, nir_imul(b, q, nir_unpack_64_2x32_split_x(b, d)));
+   return nir_pack_64_2x32_split(b, nir_unpack_64_2x32_split_x(b, r), r_hi);
+}
+
+/* r - q * d, for a 32-bit q */
+static nir_def *
+sub_mul_low_word(nir_builder *b, nir_def *r, nir_def *q, nir_def *d)
+{
+   nir_def *d_lo = nir_unpack_64_2x32_split_x(b, d);
+   nir_def *d_hi = nir_unpack_64_2x32_split_y(b, d);
+   nir_def *prod = nir_umul_2x32_64(b, q, d_lo);
+   nir_def *hi = nir_iadd(b, nir_unpack_64_2x32_split_y(b, prod), nir_imul(b, q, d_hi));
+   return nir_isub(b, r, nir_pack_64_2x32_split(b, nir_unpack_64_2x32_split_x(b, prod), hi));
+}
+
+/* Long division with digits estimated in fp32. The reciprocal is a few ulp too small, which covers
+ * every rounding error on the way (up to 7 units of 2^-24, any rounding mode): no digit is too
+ * large and the remainder never gets negative. Each digit takes 2^-19.4 of the quotient or less
+ * than one unit of that digit to the next one:
+ *
+ *    quotient          left for the next digit
+ *    < 2^64            2^44.6 + 2^32     units of 2^32, multiplied with only one imul
+ *    < 2^44.7          2^25.3 + 2^32     units of 2^32
+ *    < 2^32 + 2^25.3   2^12.6 + 2        units of 2, since it can need 33 bits
+ *    < 2^12.7          less than 2       corrected at the end
+ */
+static void
+lower_udiv64_mod64_fp32(nir_builder *b, nir_def *n, nir_def *d,
+                        nir_def **q, nir_def **r)
+{
+   const unsigned old_fp_math_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl |= nir_fp_exact;
+
+   nir_def *rcp = nir_iadd_imm(b, nir_frcp(b, u64_to_f32(b, d)), -8);
+   nir_def *rcp_hi = nir_fmul_imm(b, rcp, 1.0 / 4294967296.0);
+
+   nir_def *digit0 = nir_f2u32(b, nir_fmul(b, u64_to_f32(b, n), rcp_hi));
+   nir_def *rem = sub_mul_high_word(b, n, digit0, d);
+
+   nir_def *digit1 = nir_f2u32(b, nir_fmul(b, u64_to_f32(b, rem), rcp_hi));
+   rem = sub_mul_high_word(b, rem, digit1, d);
+
+   nir_def *digit2 = nir_f2u32(b, nir_fmul(b, u64_to_f32(b, rem), nir_fmul_imm(b, rcp, 0.5)));
+   rem = sub_mul_low_word(b, rem, digit2, nir_ishl_imm(b, d, 1));
+
+   nir_def *digit3 = nir_f2u32(b, nir_fmul(b, u64_to_f32(b, rem), rcp));
+   rem = sub_mul_low_word(b, rem, digit3, d);
+
+   nir_def *one_more = nir_uge(b, rem, d);
+   digit3 = nir_iadd(b, digit3, nir_b2i32(b, one_more));
+
+   nir_def *q_hi = nir_iadd(b, nir_iadd(b, digit0, digit1), nir_ushr_imm(b, digit2, 31));
+   *q = nir_iadd(b, nir_pack_64_2x32_split(b, nir_ishl_imm(b, digit2, 1), q_hi), nir_u2u64(b, digit3));
+   *r = nir_bcsel(b, one_more, nir_isub(b, rem, d), rem);
+
+   b->fp_math_ctrl = old_fp_math_ctrl;
+}
+
 static void
 lower_udiv64_mod64(nir_builder *b, nir_def *n, nir_def *d,
                    nir_def **q, nir_def **r)
 {
+   if (b->shader->options->lower_int64_options & nir_lower_divmod64_fp32) {
+      lower_udiv64_mod64_fp32(b, n, d, q, r);
+      return;
+   }
+
    /* TODO: We should specially handle the case where the denominator is a
     * constant.  In that case, we should be able to reduce it to a multiply by
     * a constant, some shifts, and an add.

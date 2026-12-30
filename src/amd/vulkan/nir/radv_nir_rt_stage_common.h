@@ -28,6 +28,14 @@ typedef struct glsl_type glsl_type;
  * performance. */
 #define MAX_STACK_ENTRY_COUNT 16
 
+/* LDS traversal stack entries per lane. The Xclipse 920 and 940 run ray tracing faster with 8: the
+ * LDS then stops limiting occupancy (see radv_physical_device::xclipse_rt_stack8). */
+static inline uint32_t
+radv_rt_stack_entries(const struct radv_compiler_info *compiler_info)
+{
+   return compiler_info->key.xclipse_rt_stack8 ? 8 : MAX_STACK_ENTRY_COUNT;
+}
+
 #define RADV_RT_SWITCH_NULL_CHECK_THRESHOLD 3
 
 /* Minimum number of inlined shaders to use binary search to select which shader to run. */

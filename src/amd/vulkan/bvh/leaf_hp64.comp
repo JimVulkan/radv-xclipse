@@ -1,0 +1,12 @@
+/*
+ * Copyright 2026 JimVulkan
+ *
+ * SPDX-License-Identifier: MIT
+ */
+
+#version 460
+
+/* leaf.comp for acceleration structures with HP64 box nodes (RADV_BUILD_FLAG_HP64) */
+
+#define RADV_HP64_HALVES 1
+#include "leaf_hp64.h"

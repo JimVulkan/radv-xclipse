@@ -103,6 +103,8 @@ libradv_files = files(
   'nir/radv_nir_lower_cooperative_matrix.c',
   'nir/radv_nir_lower_descriptors.c',
   'nir/radv_nir_lower_xclipse_filter.c',
+  'nir/radv_nir_scattered_reads.c',
+  'nir/radv_nir_opt_xclipse_runtime_unroll.c',
   'nir/radv_nir_lower_fs_barycentric.c',
   'nir/radv_nir_lower_fs_intrinsics.c',
   'nir/radv_nir_lower_hit_attrib_derefs.c',
@@ -202,6 +204,13 @@ libradv_files = files(
   'radv_queue.c',
   'radv_xclipse_prof.c',
   'radv_xclipse_prof.h',
+  'radv_xclipse_fg.c',
+  'radv_xclipse_fg.h',
+  'radv_xclipse_swap.c',
+  'radv_xclipse_swap.h',
+  'radv_xclipse_memstat.c',
+  'radv_xclipse_memstat.h',
+  'xclipse_fg/xclipse_frame_generation.h',
   'radv_queue.h',
   'radv_radeon_winsys.h',
   'radv_sampler.c',
@@ -263,7 +272,7 @@ foreach v : [['unorm8', 'BC_OUT_UNORM8'], ['snorm8', 'BC_OUT_SNORM8'], ['f16', '
     input : bc_decoder_glsl_file,
     output : 'bc_decoder_@0@_spv.h'.format(v[0]),
     command : [
-      prog_glslang, '-V', '-S', 'comp', '-x', '-D@0@'.format(v[1]),
+      prog_glslang, '-V', '-S', 'comp', '-x', '-D@0@'.format(v[1]), '-DBC_BLOCK_CACHE',
       '-o', '@OUTPUT@', '@INPUT@', glslang_quiet, glslang_depfile,
     ],
     depfile : 'bc_decoder_@0@_spv.h.d'.format(v[0]),
@@ -320,9 +329,18 @@ if radv_u_trace
   radv_flags += '-DRADV_U_TRACE=1'
 endif
 
+# the frame generator's NPU model (radv_xclipse_fg.c), embedded so apps need no file access
+radv_xclipse_fg_model = custom_target(
+  'radv_xclipse_fg_model.h',
+  input : [files_xxd, 'xclipse_fg/fg32x5q_256_npu.nnc'],
+  output : 'radv_xclipse_fg_model.h',
+  command : [prog_python, '@INPUT0@', '-b', '@INPUT1@', '@OUTPUT@', '-n', 'fgx_model'],
+)
+
 libvulkan_radeon = shared_library(
   'vulkan_radeon',
-  [libradv_files, radv_entrypoints, radv_drirc, sha1_h, bvh_spv, radv_annotate_layer],
+  [libradv_files, radv_entrypoints, radv_drirc, sha1_h, bvh_spv, radv_annotate_layer,
+   radv_xclipse_fg_model],
   vs_module_defs : vulkan_api_def,
   include_directories : [
     inc_include, inc_src, inc_amd, inc_amd_common, inc_amd_common_llvm,

@@ -176,6 +176,10 @@ gather_tail_call_instrs_block(nir_function *caller, const struct nir_block *bloc
 struct lower_param_info {
    nir_def *return_deref;
    nir_variable *param_var;
+   /* The variable that holds the value when leaving the function. Same as param_var, unless the parameter is
+    * discardable and only tail calls define its value.
+    */
+   nir_variable *out_var;
 };
 
 static void
@@ -238,6 +242,16 @@ lower_call_abi_for_callee(nir_function *function, unsigned wave_size)
 
    for (unsigned i = ACO_NIR_CALL_SYSTEM_ARG_COUNT; i < function->num_params; ++i) {
       param_infos[i].param_var = nir_local_variable_create(impl, function->params[i].type, "_param");
+      param_infos[i].out_var = param_infos[i].param_var;
+
+      /* The values of discardable parameters are undefined on return. Don't keep the incoming values alive for
+       * invocations that return without a tail call. With divergent calls, the invocations that skip the function
+       * have to pass on the parameters for the next one.
+       */
+      if (!function->params[i].is_return &&
+          (function->params[i].driver_attributes & ACO_NIR_PARAM_ATTRIB_DISCARDABLE) &&
+          !(function->driver_attributes & ACO_NIR_FUNCTION_ATTRIB_DIVERGENT_CALL))
+         param_infos[i].out_var = nir_local_variable_create(impl, function->params[i].type, "_out_param");
 
       if (function->params[i].is_return) {
          assert(!glsl_type_is_array(function->params[i].type) && !glsl_type_is_struct(function->params[i].type));
@@ -297,7 +311,7 @@ lower_call_abi_for_callee(nir_function *function, unsigned wave_size)
                                        call->callee->params[i + ACO_NIR_CALL_SYSTEM_ARG_COUNT].type)) -
                                       1);
                   else
-                     nir_store_var(&b, param_infos[i + ACO_NIR_CALL_SYSTEM_ARG_COUNT].param_var, call->params[i].ssa,
+                     nir_store_var(&b, param_infos[i + ACO_NIR_CALL_SYSTEM_ARG_COUNT].out_var, call->params[i].ssa,
                                    (0x1 << call->params[i].ssa->num_components) - 1);
                }
 
@@ -345,7 +359,7 @@ lower_call_abi_for_callee(nir_function *function, unsigned wave_size)
       b.cursor = nir_after_impl(impl);
 
       for (unsigned i = ACO_NIR_CALL_SYSTEM_ARG_COUNT; i < function->num_params; ++i)
-         nir_store_param_amd(&b, nir_load_var(&b, param_infos[i].param_var), .param_idx = i);
+         nir_store_param_amd(&b, nir_load_var(&b, param_infos[i].out_var), .param_idx = i);
       shader_addr = nir_load_var(&b, tail_call_pc);
       nir_def *ballot = nir_ballot(&b, 1, wave_size, nir_ine_imm(&b, shader_addr, 0));
       nir_def *ballot_addr = nir_read_invocation(&b, shader_addr, nir_find_lsb(&b, ballot));

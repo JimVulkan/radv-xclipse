@@ -12,6 +12,8 @@
 #ifndef RADV_AMDGPU_BO_H
 #define RADV_AMDGPU_BO_H
 
+#include "util/list.h"
+#include "util/rb_tree.h"
 #include "radv_amdgpu_winsys.h"
 
 struct radv_amdgpu_winsys_bo_log {
@@ -38,12 +40,23 @@ struct radv_amdgpu_winsys_bo {
 
    bool emulate_sparse_residency;
 
+   /* Exynos 2200 only, see radv_amdgpu_sparse_range. */
+   struct rb_tree sparse_ranges;     /* virtual: what is mapped where */
+   struct list_head sparse_bindings; /* not virtual: the ranges that show this BO, next = NULL before the first */
+
    /* The alignment this BO was created with (the IB reuse cache matches on it at destroy). */
    unsigned xclipse_alignment;
+
+   /* What the kernel buffer was created with, to create it again after a swap. */
+   uint32_t kernel_heap;
+   uint64_t kernel_flags;
+   bool swapped_out; /* no kernel buffer, the address range is mapped as unbound sparse memory */
 
    /* Counted by radv_xclipse_bo_churn() at create? Read back at destroy, so imports (never counted)
     * are not subtracted. */
    bool churn_counted;
+
+   uint16_t memstat_slot; /* see radv_xclipse_memstat.h */
 };
 
 static inline struct radv_amdgpu_winsys_bo *

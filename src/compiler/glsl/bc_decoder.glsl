@@ -40,7 +40,33 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Bc
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer BcSrcBlocks8 { uvec2 b[]; };
 #endif
 
+/* BC_BLOCK_CACHE (RADV only): BC7 -> BC3 / ASTC re-encodes go through a table keyed by
+ * the 16 source bytes (pc.cache_va, radv_meta_bc_decode.c). DXVK re-uploads the same content in new
+ * images, so most blocks were transcoded before. Two-way sets of two 32-byte entries, one 64-byte
+ * line per set. Entries are written and read without synchronisation; the stored key is mixed with
+ * the result and variant (bc_cache_vmix()), so a torn or stale entry reads as a miss, never as a
+ * wrong block. */
+#if defined(BC_BLOCK_CACHE) && (defined(BC_OUT_BC3) || defined(BC_OUT_ASTC7))
+#define BC_CACHE
+#if !defined(BC_SRC_BUFFER)
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#endif
+layout(buffer_reference, std430, buffer_reference_align = 64) buffer BcCache { uvec4 e[]; };
+#if defined(BC_OUT_ASTC7)
+#define BC_CACHE_TAG 0x41u
+#else
+#define BC_CACHE_TAG 0x33u
+#endif
+#endif
+
+#if defined(BC_CACHE)
+/* 256 blocks per workgroup: the misses are gathered into the first lanes (bc_cache_main()), so a
+ * mostly-hit workgroup decodes with one wave of its eight. Keep in sync with bc_dispatch_wg(). */
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+#else
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#endif
 
 /* Compressed plane, one uint texel per 4x4 block: RG32_UINT for 8-byte blocks, RGBA32_UINT for
  * 16-byte blocks. */
@@ -149,7 +175,40 @@ layout(push_constant) uniform push_constants {
    uvec2 src_va;
    uint src_row_blocks;
    uint src_slice_blocks;
+#if defined(BC_CACHE)
+   /* The block cache; 0 = off. cache_mask = entries - 1. */
+   uvec2 cache_va;
+   uint cache_mask;
+#endif
 } pc;
+
+#if defined(BC_CACHE)
+uint
+bc_cache_slot(uvec4 b)
+{
+   uint h = b.x * 0x9e3779b9u;
+   h = (h ^ (h >> 16) ^ b.y) * 0x85ebca6bu;
+   h = (h ^ (h >> 13) ^ b.z) * 0xc2b2ae35u;
+   h = (h ^ (h >> 16) ^ b.w) * 0x27d4eb2fu;
+   return h ^ (h >> 15);
+}
+
+/* An entry is {block ^ bc_cache_vmix(result), result}: the stored key only matches the block when
+ * it was written together with that result, so a torn or stale entry is a miss. */
+uvec4
+bc_cache_vmix(uvec4 v)
+{
+   uint h = 0x165667b1u ^ BC_CACHE_TAG;
+   h = (h ^ v.x) * 0x9e3779b1u; h = (h ^ v.y) * 0x85ebca77u;
+   h = (h ^ v.z) * 0xc2b2ae3du; h = (h ^ v.w) * 0x27d4eb2fu;
+   uvec4 m;
+   m.x = h ^ (h >> 15); h = m.x * 0x2c1b3c6du;
+   m.y = h ^ (h >> 12); h = m.y * 0x297a2d39u;
+   m.z = h ^ (h >> 15); h = m.z * 0x9e3779b1u;
+   m.w = h ^ (h >> 13);
+   return m;
+}
+#endif
 
 /* Keep in sync with enum vk_texcompress_bc_format. */
 #define BC_FMT_BC4_UNORM  0
@@ -2459,11 +2518,121 @@ uvec4 a7_encode()
 
 /* ------------------------------------------------------------------- main */
 
+/* [BCCONTENT]: sample 64 source blocks per dispatch for the content-repeat census.
+ * Unsynchronised reads can show false distinct keys, never false matches. */
+void bc_content_sample(uvec4 blk, int bx, int by, ivec2 nblocks)
+{
+   if (pc.hash_slot >= 0) {
+      const int total = nblocks.x * nblocks.y;
+      const int idx = by * nblocks.x + bx;
+      const int stride = max(1, total / 64);
+      if (idx % stride == 0) {
+         const int k = idx / stride;
+         if (k < 64) {
+            uint h = blk.x * 0x9e3779b9u;
+            h ^= blk.y * 0x85ebca6bu;
+            h ^= blk.z * 0xc2b2ae35u;
+            h ^= blk.w * 0x27d4eb2fu;
+            h ^= uint(idx) * 0x165667b1u;
+            h ^= h >> 15;
+            hist.bucket[BC_HASH_BASE + uint(pc.hash_slot) * 64u + uint(k)] = h;
+         }
+      }
+   }
+}
+
+#if defined(BC_CACHE)
+shared uvec4 bcc_blk[256];
+shared uint bcc_pos[256];
+shared uint bcc_n;
+
+/* Every lane looks its block up; a hit stores the cached result. The misses are packed into the
+ * first lanes of the workgroup, which decode them, so the decode costs ceil(misses / 32) waves
+ * instead of every wave that holds one miss. */
+void bc_cache_main()
+{
+   const ivec2 nblocks = ivec2((pc.extent_x + 3) >> 2, (pc.extent_y + 3) >> 2);
+   const int layer = int(gl_GlobalInvocationID.z);
+   const uint li = gl_LocalInvocationIndex;
+   const bool on = pc.cache_va != uvec2(0u);
+   BcCache cache = BcCache(pc.cache_va);
+
+   if (li == 0u)
+      bcc_n = 0u;
+   barrier();
+
+   const int bx = int(gl_GlobalInvocationID.x), by = int(gl_GlobalInvocationID.y);
+   if (bx < nblocks.x && by < nblocks.y) {
+#if defined(BC_SRC_BUFFER)
+      const uint src_idx = uint(layer) * pc.src_slice_blocks + uint(by) * pc.src_row_blocks + uint(bx);
+      const uvec4 blk = BcSrcBlocks(pc.src_va).b[src_idx];
+#else
+      const uvec4 blk = texelFetch(s_blocks, ivec3((pc.offset.x >> 2) + bx, (pc.offset.y >> 2) + by,
+                                                   pc.offset.z + layer), 0);
+#endif
+      bc_content_sample(blk, bx, by, nblocks);
+      bool hit = false;
+      if (on) {
+         /* A set is one 64-byte line holding two entries; way 0 is the newer. */
+         const uint ce = (bc_cache_slot(blk) & pc.cache_mask) * 4u;
+         const uvec4 k0 = cache.e[ce], v0 = cache.e[ce + 1u];
+         const uvec4 k1 = cache.e[ce + 2u], v1 = cache.e[ce + 3u];
+         const ivec3 dst = ivec3((pc.offset.x >> 2) + bx, (pc.offset.y >> 2) + by, pc.offset.z + layer);
+         if (k0 == (blk ^ bc_cache_vmix(v0))) {
+            imageStore(o_img, dst, v0);
+            hit = true;
+         } else if (k1 == (blk ^ bc_cache_vmix(v1))) {
+            imageStore(o_img, dst, v1);
+            hit = true;
+         }
+      }
+      if (!hit) {
+         const uint i = atomicAdd(bcc_n, 1u);
+         bcc_blk[i] = blk;
+         bcc_pos[i] = uint(bx) | (uint(by) << 16);
+      }
+   }
+   barrier();
+
+   if (li >= bcc_n)
+      return;
+   const uvec4 blk = bcc_blk[li];
+   const uint pos = bcc_pos[li];
+   const ivec3 dst = ivec3((pc.offset.x >> 2) + int(pos & 0xffffu), (pc.offset.y >> 2) + int(pos >> 16),
+                           pc.offset.z + layer);
+   bc7_decode_block(blk);
+#if defined(BC_OUT_ASTC7)
+   const uvec4 res = a7_encode();
+#else
+   const uvec4 res = bc_bc3_encode();
+#endif
+   imageStore(o_img, dst, res);
+   if (on) {
+      /* Way 0 moves to way 1 and the new entry takes way 0. */
+      const uint ce = (bc_cache_slot(blk) & pc.cache_mask) * 4u;
+      const uvec4 k0 = cache.e[ce], v0 = cache.e[ce + 1u];
+      const uvec4 nk = blk ^ bc_cache_vmix(res);
+      /* Another lane of a flat region may have just stored the same entry: do not push the older
+       * way out with a second copy. */
+      if (k0 != nk || v0 != res) {
+         cache.e[ce + 2u] = k0;
+         cache.e[ce + 3u] = v0;
+         cache.e[ce] = nk;
+         cache.e[ce + 1u] = res;
+      }
+   }
+}
+#endif
+
 void main()
 {
 #if defined(BC_OUT_ASTC7)
    /* Before any invocation can return: the fill ends in a workgroup barrier. */
    a7_lds_fill();
+#endif
+#if defined(BC_CACHE)
+   bc_cache_main();
+   return;
 #endif
    /* One invocation per 4x4 block; radv_meta_bc_decode.c sizes the dispatch in blocks.
     * Skip out-of-range invocations: a zero block has no BC7 mode bit and would read the mode
@@ -2496,25 +2665,7 @@ void main()
    uvec4 blk = texelFetch(s_blocks, ivec3(c0.x >> 2, c0.y >> 2, c0.z), 0);
 #endif
 
-   /* [BCCONTENT]: sample 64 source blocks per dispatch for the content-repeat census.
-    * Unsynchronised reads can show false distinct keys, never false matches. */
-   if (pc.hash_slot >= 0) {
-      const int total = nblocks.x * nblocks.y;
-      const int idx = by * nblocks.x + bx;
-      const int stride = max(1, total / 64);
-      if (idx % stride == 0) {
-         const int k = idx / stride;
-         if (k < 64) {
-            uint h = blk.x * 0x9e3779b9u;
-            h ^= blk.y * 0x85ebca6bu;
-            h ^= blk.z * 0xc2b2ae35u;
-            h ^= blk.w * 0x27d4eb2fu;
-            h ^= uint(idx) * 0x165667b1u;
-            h ^= h >> 15;
-            hist.bucket[BC_HASH_BASE + uint(pc.hash_slot) * 64u + uint(k)] = h;
-         }
-      }
-   }
+   bc_content_sample(blk, bx, by, nblocks);
 
    /* 1 in 64 blocks feeds the histogram (endpoints are bytes 0-1, already read).
     * Skipped on the transcode path, which must stay ALU-free. */

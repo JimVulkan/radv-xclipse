@@ -253,6 +253,9 @@ struct NOP_ctx_gfx11 {
    /* RDNA2 VcmpxExecWARHazard (Xclipse, DeviceInfo::vcmpx_exec_war) */
    bool has_nonVALU_exec_read = false;
 
+   /* Stale DPP reads (Xclipse 940 and 950, DeviceInfo::dpp_fi_valu_drain) */
+   std::bitset<256> vgpr_written_by_valu;
+
    /* LdsDirectVMEMHazard */
    std::bitset<256> vgpr_used_by_vmem_load;
    std::bitset<256> vgpr_used_by_vmem_sample;
@@ -283,6 +286,7 @@ struct NOP_ctx_gfx11 {
    {
       has_Vcmpx |= other.has_Vcmpx;
       has_nonVALU_exec_read |= other.has_nonVALU_exec_read;
+      vgpr_written_by_valu |= other.vgpr_written_by_valu;
       vgpr_used_by_vmem_load |= other.vgpr_used_by_vmem_load;
       vgpr_used_by_vmem_sample |= other.vgpr_used_by_vmem_sample;
       vgpr_used_by_vmem_bvh |= other.vgpr_used_by_vmem_bvh;
@@ -305,6 +309,7 @@ struct NOP_ctx_gfx11 {
    bool operator==(const NOP_ctx_gfx11& other) const
    {
       return has_Vcmpx == other.has_Vcmpx && has_nonVALU_exec_read == other.has_nonVALU_exec_read &&
+             vgpr_written_by_valu == other.vgpr_written_by_valu &&
              vgpr_used_by_vmem_load == other.vgpr_used_by_vmem_load &&
              vgpr_used_by_vmem_sample == other.vgpr_used_by_vmem_sample &&
              vgpr_used_by_vmem_bvh == other.vgpr_used_by_vmem_bvh &&
@@ -1496,6 +1501,29 @@ handle_instruction_gfx11(State& state, NOP_ctx_gfx11& ctx, aco_ptr<Instruction>&
       if (count < wait.va_vdst) {
          ldsdir->wait_vdst = MIN2(ldsdir->wait_vdst, count);
          wait.va_vdst = MIN2(wait.va_vdst, count);
+      }
+   }
+
+   /* Xclipse 940 and 950: a DPP read with fetch_inactive doesn't see a VALU write which is still in
+    * flight if lanes are inactive. NOPs don't help, only the wait. Any older VALU write counts as in
+    * flight until there is an explicit wait, since nobody checked the implicit ones of
+    * parse_depctr_wait() for this.
+    */
+   if (state.program->dev.dpp_fi_valu_drain) {
+      if ((instr->opcode == aco_opcode::s_waitcnt_depctr || instr->isLDSDIR()) && wait.va_vdst == 0)
+         ctx.vgpr_written_by_valu.reset();
+
+      const bool fetch_inactive = (instr->isDPP16() && instr->dpp16().fetch_inactive) ||
+                                  (instr->isDPP8() && instr->dpp8().fetch_inactive);
+      if (fetch_inactive && test_vgpr_bitset(ctx.vgpr_written_by_valu, instr->operands[0])) {
+         bld.sopp(aco_opcode::s_waitcnt_depctr, 0x0fff);
+         wait.va_vdst = 0;
+         ctx.vgpr_written_by_valu.reset();
+      }
+
+      if (instr->isVALU()) {
+         for (const Definition& def : instr->definitions)
+            fill_vgpr_bitset(ctx.vgpr_written_by_valu, def.physReg(), def.bytes());
       }
    }
 

@@ -1328,7 +1328,7 @@ insert_return(isel_context& ctx)
    for (auto param_info : ctx.callee_info.param_infos) {
       if (!param_info.is_reg || !param_info.needs_explicit_preservation)
          continue;
-      ++preserved_param_count;
+      preserved_param_count += is_split_param(param_info) ? param_info.def.size() : 1;
    }
    unsigned src_count = preserved_param_count + 1;
    Instruction* ret = create_instruction(aco_opcode::p_return, Format::PSEUDO, src_count, 0);
@@ -1346,6 +1346,16 @@ insert_return(isel_context& ctx)
       if (!param_info.is_reg || !param_info.needs_explicit_preservation)
          continue;
       Temp param_temp = param_info.def.getTemp();
+      if (is_split_param(param_info)) {
+         /* These are never modified, see is_tail_call_compatible(). */
+         const auto& elems = ctx.allocated_vec.at(param_temp.id());
+         for (unsigned j = 0; j < param_info.def.size(); j++) {
+            Operand op = Operand(elems[j]);
+            op.setPrecolored(param_info.def.physReg().advance(j * 4));
+            ret->operands[def_idx++] = op;
+         }
+         continue;
+      }
       if (i == ACO_NIR_CALL_SYSTEM_ARG_DIVERGENT_PC)
          param_temp = ctx.next_divergent_pc;
       else if (i == ACO_NIR_CALL_SYSTEM_ARG_UNIFORM_PC)
@@ -1415,6 +1425,18 @@ select_program_rt(isel_context& ctx, unsigned shader_count, struct nir_shader* c
       Instruction* startpgm = add_startpgm(&ctx, true);
 
       append_logical_start(ctx.block);
+      /* The other users of split parameters need the whole vector. */
+      for (const auto& info : ctx.callee_info.param_infos) {
+         if (!is_split_param(info))
+            continue;
+         const auto& elems = ctx.allocated_vec[info.def.tempId()];
+         Instruction* vec = create_instruction(aco_opcode::p_create_vector, Format::PSEUDO,
+                                               info.def.size(), 1);
+         for (unsigned j = 0; j < info.def.size(); j++)
+            vec->operands[j] = Operand(elems[j]);
+         vec->definitions[0] = Definition(info.def.getTemp());
+         ctx.block->instructions.emplace_back(vec);
+      }
       split_arguments(&ctx, startpgm);
       visit_function_impl(&ctx, impl);
       /* This block doesn't need a p_reload_preserved, we add it manually after p_return */

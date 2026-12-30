@@ -104,7 +104,7 @@ gather_fs_frag_pos(nir_builder *b, nir_intrinsic_instr *intr, void *data)
          ((comp_mask & 0x2 ? nir_def_bits_used(nir_scalar_resolved(&intr->def, 1)) == 0x1 : 0) << 1);
 
       state->has_pixel_coord = true;
-      state->frag_pos_integer_uses |= comp_mask;
+      state->frag_pos_integer_uses |= comp_mask & ~only_bit0_uses;
       state->frag_pos_only_bit0_uses |= only_bit0_uses;
       return false;
    }
@@ -129,8 +129,9 @@ get_quad_pos(nir_builder *b, bool is_float)
 
    /* quad_pos.x = subgroup_invocation & 0x1;
     * quad_pos.y = (subgroup_invocation >> 1) & 0x1;
+    * We only care about the lowest bit of the result, so the "& 0x1" can be skipped.
     */
-   nir_def *quad_pos = nir_iand_imm(b, nir_vec2(b, invoc_id, nir_ushr_imm(b, invoc_id, 1)), 0x1);
+   nir_def *quad_pos = nir_vec2(b, invoc_id, nir_ushr_imm(b, invoc_id, 1));
 
    return is_float ? nir_u2f32(b, quad_pos) : quad_pos;
 }
@@ -209,7 +210,7 @@ lower_fs_frag_pos(nir_builder *b, nir_intrinsic_instr *intr, void *data)
             nir_def_replace(&intr->def, nir_f2u16(b, nir_load_frag_coord_xy(b)));
          }
          return true;
-      } else if (state->frag_pos_only_bit0_uses == 0x3) {
+      } else if (state->frag_pos_only_bit0_uses && !state->frag_pos_integer_uses) {
          /* Replacing only one component isn't beneficial since pixel_coord gives us the second
           * component for free, which is why we replace either both components or neither.
           */

@@ -68,6 +68,19 @@
  * cf_node (see dead_cf_list()) so this is a convenient place to remove them.
  */
 
+/* A block which contains something that keeps every if or loop around it alive:
+ * a side effect, a jump, or a definition which is used outside of the node that
+ * was tested. Nodes inside of that node which contain the block are not dead
+ * for the same reason. Without this, each level of nested control flow would
+ * walk the same instructions again.
+ *
+ * Only valid as long as nothing was removed since.
+ */
+struct live_block {
+   nir_block *block;
+   unsigned num_changes;
+};
+
 static void
 opt_constant_if(nir_if *if_stmt, bool condition)
 {
@@ -169,7 +182,31 @@ def_only_used_in_cf_node(nir_def *def, void *_node)
  */
 
 static bool
-node_is_dead(nir_cf_node *node)
+jump_is_side_effect(nir_jump_instr *jump, nir_cf_node *node)
+{
+   /* Return and halt instructions can cause us to skip over other
+    * side-effecting instructions after the loop, so consider them to
+    * have side effects here.
+    */
+   if (jump->type == nir_jump_return || jump->type == nir_jump_halt ||
+       jump->type == nir_jump_abort)
+      return true;
+
+   /* When the block is not inside a loop, break and continue might also
+    * cause a skip.
+    */
+   if (node->type == nir_cf_node_loop)
+      return false;
+
+   for (nir_cf_node *n = &jump->instr.block->cf_node; n != node; n = n->parent) {
+      if (n->type == nir_cf_node_loop)
+         return false;
+   }
+   return true;
+}
+
+static bool
+node_is_dead(nir_cf_node *node, nir_block **live)
 {
    assert(node->type == nir_cf_node_loop || node->type == nir_cf_node_if);
 
@@ -183,30 +220,15 @@ node_is_dead(nir_cf_node *node)
       return false;
 
    nir_foreach_block_in_cf_node(block, node) {
-      bool inside_loop = node->type == nir_cf_node_loop;
-      for (nir_cf_node *n = &block->cf_node;
-           !inside_loop && n != node; n = n->parent) {
-         if (n->type == nir_cf_node_loop)
-            inside_loop = true;
-      }
+      *live = block;
 
       nir_foreach_instr(instr, block) {
          if (instr->type == nir_instr_type_call ||
              instr->type == nir_instr_type_cmat_call)
             return false;
 
-         /* Return and halt instructions can cause us to skip over other
-          * side-effecting instructions after the loop, so consider them to
-          * have side effects here.
-          *
-          * When the block is not inside a loop, break and continue might also
-          * cause a skip.
-          */
          if (instr->type == nir_instr_type_jump &&
-             (!inside_loop ||
-              nir_instr_as_jump(instr)->type == nir_jump_return ||
-              nir_instr_as_jump(instr)->type == nir_jump_halt ||
-              nir_instr_as_jump(instr)->type == nir_jump_abort))
+             jump_is_side_effect(nir_instr_as_jump(instr), node))
             return false;
 
          if (instr->type == nir_instr_type_intrinsic) {
@@ -270,9 +292,30 @@ node_is_dead(nir_cf_node *node)
    return true;
 }
 
+/* Like node_is_dead(), but tries what is known about the parent node first and
+ * returns what is known about this one in "live".
+ */
 static bool
-dead_cf_block(nir_block *block)
+following_node_is_dead(nir_cf_node *node, const struct live_block *parent_live,
+                       struct live_block *live, unsigned num_changes)
 {
+   if (parent_live->block && parent_live->num_changes == num_changes &&
+       block_in_cf_node(parent_live->block, node)) {
+      *live = *parent_live;
+      return false;
+   }
+
+   live->block = NULL;
+   live->num_changes = num_changes;
+   return node_is_dead(node, &live->block);
+}
+
+static bool
+dead_cf_block(nir_block *block, const struct live_block *parent_live,
+              struct live_block *live, unsigned num_changes)
+{
+   live->block = NULL;
+
    /* opt_constant_if() doesn't handle this case. */
    if (nir_block_ends_in_jump(block) &&
        !exec_node_is_tail_sentinel(block->cf_node.node.next)) {
@@ -290,7 +333,7 @@ dead_cf_block(nir_block *block)
          return true;
       }
 
-      if (node_is_dead(&following_if->cf_node)) {
+      if (following_node_is_dead(&following_if->cf_node, parent_live, live, num_changes)) {
          nir_cf_node_remove(&following_if->cf_node);
          return true;
       }
@@ -300,7 +343,7 @@ dead_cf_block(nir_block *block)
    if (!following_loop)
       return false;
 
-   if (!node_is_dead(&following_loop->cf_node))
+   if (!following_node_is_dead(&following_loop->cf_node, parent_live, live, num_changes))
       return false;
 
    nir_cf_node_remove(&following_loop->cf_node);
@@ -308,18 +351,22 @@ dead_cf_block(nir_block *block)
 }
 
 static bool
-dead_cf_list(struct exec_list *list, bool *list_ends_in_jump)
+dead_cf_list(struct exec_list *list, bool *list_ends_in_jump,
+             struct live_block parent_live, unsigned *num_changes)
 {
    bool progress = false;
    *list_ends_in_jump = false;
 
    nir_cf_node *prev = NULL;
+   struct live_block live = { NULL };
 
    foreach_list_typed(nir_cf_node, cur, node, list) {
       switch (cur->type) {
       case nir_cf_node_block: {
          nir_block *block = nir_cf_node_as_block(cur);
-         while (dead_cf_block(block)) {
+         while (dead_cf_block(block, &parent_live, &live, *num_changes)) {
+            (*num_changes)++;
+
             /* We just deleted the if or loop after this block.
              * nir_cf_node_remove may have deleted the block before
              * or after it -- which one is an implementation detail.
@@ -350,8 +397,8 @@ dead_cf_list(struct exec_list *list, bool *list_ends_in_jump)
       case nir_cf_node_if: {
          nir_if *if_stmt = nir_cf_node_as_if(cur);
          bool then_ends_in_jump, else_ends_in_jump;
-         progress |= dead_cf_list(&if_stmt->then_list, &then_ends_in_jump);
-         progress |= dead_cf_list(&if_stmt->else_list, &else_ends_in_jump);
+         progress |= dead_cf_list(&if_stmt->then_list, &then_ends_in_jump, live, num_changes);
+         progress |= dead_cf_list(&if_stmt->else_list, &else_ends_in_jump, live, num_changes);
 
          if (then_ends_in_jump && else_ends_in_jump) {
             *list_ends_in_jump = true;
@@ -359,6 +406,7 @@ dead_cf_list(struct exec_list *list, bool *list_ends_in_jump)
             if (!exec_list_is_empty(&next->instr_list) ||
                 !exec_node_is_tail_sentinel(next->cf_node.node.next)) {
                nir_remove_after_cf_node(cur);
+               (*num_changes)++;
                return true;
             }
          }
@@ -370,13 +418,14 @@ dead_cf_list(struct exec_list *list, bool *list_ends_in_jump)
          nir_loop *loop = nir_cf_node_as_loop(cur);
          assert(!nir_loop_has_continue_construct(loop));
          bool dummy;
-         progress |= dead_cf_list(&loop->body, &dummy);
+         progress |= dead_cf_list(&loop->body, &dummy, live, num_changes);
 
          nir_block *next = nir_cf_node_as_block(nir_cf_node_next(cur));
          if (nir_block_num_preds(next) == 0 &&
              (!exec_list_is_empty(&next->instr_list) ||
               !exec_node_is_tail_sentinel(next->cf_node.node.next))) {
             nir_remove_after_cf_node(cur);
+            (*num_changes)++;
             return true;
          }
          break;
@@ -423,7 +472,8 @@ static bool
 opt_dead_cf_impl(nir_function_impl *impl)
 {
    bool dummy;
-   bool progress = dead_cf_list(&impl->body, &dummy);
+   unsigned num_changes = 0;
+   bool progress = dead_cf_list(&impl->body, &dummy, (struct live_block){ NULL }, &num_changes);
    progress |= delete_final_return(impl);
 
    if (progress) {

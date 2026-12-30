@@ -113,6 +113,7 @@ struct aco_ps_prolog_info {
 struct aco_shader_info {
    enum ac_hw_stage hw_stage;
    uint8_t wave_size;
+   uint8_t max_waves; /* Limit of waves per SIMD, 0 for that of the hardware. */
    bool schedule_ngg_pos_exports; /* Whether we should schedule position exports up or not. */
    bool image_2d_view_of_3d;
    unsigned workgroup_size;
@@ -183,6 +184,11 @@ struct aco_compiler_options {
     * compare-and-swap loop (v_cmpx after buffer_atomic_cmpswap, s_andn2 exec at the latch) hung
     * the GPU in about 4 of 5 runs of probe/gfx/f64mm; with it, 8 of 8 passed. */
    bool vcmpx_exec_war;
+   /* A DPP instruction with fetch_inactive can read the old value of a VGPR which a VALU
+    * instruction has just written, if lanes are inactive: wait for the write first. On the Xclipse
+    * 940 and 950 a third of dEQP-VK.glsl.derivate.*.dynamic_loop.* failed without it, with whole
+    * quads one iteration behind. */
+   bool dpp_fi_valu_drain;
    /* Global/scratch immediate offsets are 12-bit signed (-2048..2047) as on RDNA2, although the
     * GFX11 encoding has a 13-bit field. Measured on the Xclipse 920 (probe/gfx/rt/goffprobe): a
     * global access at +2800 or +4092 lands 4 KiB low. */
@@ -203,6 +209,10 @@ struct aco_compiler_options {
     * does, so without this every scratch access faults until the kernel's 5 s job timeout
     * (probe/gfx/rt/scratchprobe). */
    bool gfx10_scratch_init;
+   /* Never emit scratch instructions with neither ADDR nor SADDR. GFX10.3 and GFX11 encode that form
+    * differently (SADDR = 0x7f, or null with SVE = 0), and with GFX11's encoding the Xclipse 920
+    * hangs on the first access. With an address in SADDR, both agree. */
+   bool scratch_needs_address;
    uint32_t address32_hi;
 };
 

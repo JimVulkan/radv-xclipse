@@ -48,6 +48,27 @@ radv_encode_instance_gfx10_3(VOID_REF dst_addr, vk_ir_instance_node src)
 }
 
 void
+radv_encode_instance_hp64(VOID_REF dst_addr, vk_ir_instance_node src, uint32_t root_node)
+{
+   REF(radv_hp64_instance_node) dst = REF(radv_hp64_instance_node)(dst_addr);
+
+   radv_accel_struct_header blas_header = DEREF(REF(radv_accel_struct_header)(src.base_ptr));
+
+   mat4 transform = mat4(src.otw_matrix);
+   DEREF(dst).wto_matrix = mat3x4(transpose(inverse(transpose(transform))));
+   DEREF(dst).bvh_ptr = addr_to_node(src.base_ptr + blas_header.bvh_offset) |
+                        radv_encode_blas_pointer_flags(src.sbt_offset_and_flags >> 24, blas_header.geometry_type);
+   DEREF(dst).root_node = root_node;
+   DEREF(dst).sbt_offset_and_mask =
+      (src.sbt_offset_and_flags & 0xffffff) | (src.custom_instance_and_mask & 0xff000000);
+
+   DEREF(dst).instance_id = src.instance_id;
+   DEREF(dst).custom_instance = src.custom_instance_and_mask & 0xffffff;
+   DEREF(dst).bvh_offset = blas_header.bvh_offset;
+   DEREF(dst).otw_matrix = mat3x4(transform);
+}
+
+void
 radv_encode_triangle_gfx10_3(VOID_REF dst_addr, vk_ir_triangle_node src)
 {
    REF(radv_bvh_triangle_node) dst = REF(radv_bvh_triangle_node)(dst_addr);

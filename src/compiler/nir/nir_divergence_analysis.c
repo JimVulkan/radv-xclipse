@@ -843,6 +843,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_sparse_residency_code_and:
    case nir_intrinsic_bvh64_intersect_ray_amd:
    case nir_intrinsic_bvh8_intersect_ray_amd:
+   case nir_intrinsic_bvh_dual_intersect_ray_amd:
    case nir_intrinsic_load_sample_positions_amd:
    case nir_intrinsic_image_deref_load_param_intel:
    case nir_intrinsic_image_heap_load_param_intel:
@@ -1128,6 +1129,7 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
    case nir_intrinsic_store_shared_unlock_nv:
    case nir_intrinsic_match_any_nv:
    case nir_intrinsic_bvh_stack_rtn_amd:
+   case nir_intrinsic_bvh_stack_push8_pop2_rtn_amd:
    case nir_intrinsic_cmat_load_shared_nv:
    case nir_intrinsic_cmat_mov_transpose_nv:
    case nir_intrinsic_load_tile_image:

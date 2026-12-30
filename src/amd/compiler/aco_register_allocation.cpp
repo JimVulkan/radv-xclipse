@@ -1513,7 +1513,7 @@ get_reg_specified(ra_ctx& ctx, const RegisterFile& reg_file, RegClass rc,
    /* VCC is outside the bounds */
    bool is_vcc =
       info.rc.type() == RegType::sgpr && vcc_win.contains(reg_win) && ctx.program->needs_vcc;
-   bool is_m0 = info.rc == s1 && reg == m0 && can_write_m0(instr);
+   bool is_m0 = info.rc == s1 && reg == m0 && can_write_m0(instr.get());
    if (!info.bounds.contains(reg_win) && !is_vcc && !is_m0)
       return false;
 
@@ -4358,6 +4358,12 @@ register_allocation(Program* program, ra_test_policy policy)
    program->config->num_vgprs =
       std::min<uint16_t>(get_vgpr_alloc(program, ctx.max_used_vgpr + 1), 256);
    program->config->num_sgprs = get_sgpr_alloc(program, ctx.max_used_sgpr + 1);
+
+   /* The size of the VGPR allocation is what limits the number of waves. */
+   if (program->info.max_waves) {
+      const uint16_t vgprs = get_addr_regs_from_waves(program, program->dev.max_waves_per_simd).vgpr;
+      program->config->num_vgprs = std::max<unsigned>(program->config->num_vgprs, vgprs);
+   }
 
    program->progress = CompilationProgress::after_ra;
 }

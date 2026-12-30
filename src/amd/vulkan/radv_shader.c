@@ -82,7 +82,8 @@ get_nir_options_for_stage(struct radv_compiler_info *compiler_info, mesa_shader_
    /* Xclipse 530: every taken loop branch costs about as much as two dependent FMAs, so a loop with a
     * small body runs far below the ALU rate (perfax cs_calu, 256 iterations of 2 dependent FMAs:
     * 2.33 ms, the same loop written 4 times per iteration 1.67 ms, vendor 1.68 ms). The vendor's
-    * compiler unrolls such loops; unroll the ones with an exact trip count by 2, 4 or 8. The 920
+    * compiler unrolls such loops; unroll the ones with an exact trip count by 2, 4 or 8. The 940 is
+    * the same (cs_calu 0.537 -> 0.458 ms, vendor 0.447), and so is the 950 (0.522 -> 0.371, 0.394). The 920
     * runs both forms at the same speed (1.11 / 1.10 ms). RADV_XCLIPSE_UNROLL=<max cost> overrides,
     * 0 turns it off. */
    {
@@ -205,22 +206,67 @@ radv_can_dump_shader_stats(const struct radv_compiler_info *compiler_info, nir_s
    return compiler_info->debug.dump_shader_stats && !is_meta_shader(nir);
 }
 
-void
-radv_optimize_nir(struct nir_shader *shader, bool optimize_conservatively)
+/* Whether the shader still has local variables, which later rounds may turn into SSA values once
+ * the loops that index them are unrolled.
+ */
+static bool
+radv_has_local_vars(struct nir_shader *shader)
 {
-   bool progress;
+   NIR_PASS(_, shader, nir_remove_dead_variables, nir_var_function_temp, NULL);
+
+   nir_foreach_function_impl (impl, shader) {
+      if (!exec_list_is_empty(&impl->locals))
+         return true;
+   }
+   return false;
+}
+
+/* Whether there are derefs of anything but descriptors. */
+static bool
+radv_has_memory_derefs(struct nir_shader *shader)
+{
+   nir_foreach_function_impl (impl, shader) {
+      nir_foreach_block (block, impl) {
+         nir_foreach_instr (instr, block) {
+            if (instr->type == nir_instr_type_deref &&
+                !nir_deref_mode_must_be(nir_instr_as_deref(instr), nir_var_uniform | nir_var_image))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
+/* How far radv_optimize_nir_impl() goes. */
+enum radv_optimize_rounds {
+   RADV_OPTIMIZE_ONCE,
+   RADV_OPTIMIZE_PARTIAL, /* two rounds, more while there are local variables or ifs and loops change */
+   RADV_OPTIMIZE_FULL,
+};
+
+static void
+radv_optimize_nir_impl(struct nir_shader *shader, enum radv_optimize_rounds rounds)
+{
+   unsigned round = 0;
+   bool progress, cf_progress;
 
    NIR_PASS(_, shader, nir_lower_alu_width, vectorize_vec2_16bit, shader->options);
    NIR_PASS(_, shader, nir_opt_fp_math_ctrl);
 
+   /* No pass in the loop creates derefs, so without any there is nothing to do for these. */
+   const bool has_memory_derefs = radv_has_memory_derefs(shader);
+
    struct set *skip = _mesa_pointer_set_create(NULL);
    do {
       progress = false;
+      cf_progress = false;
 
-      NIR_LOOP_PASS(progress, skip, shader, nir_split_array_vars, nir_var_function_temp);
-      NIR_LOOP_PASS(progress, skip, shader, nir_shrink_vec_array_vars, nir_var_function_temp | nir_var_mem_shared);
-      NIR_LOOP_PASS(progress, skip, shader, nir_opt_copy_prop_vars);
-      NIR_LOOP_PASS(progress, skip, shader, nir_opt_dead_write_vars);
+      if (has_memory_derefs) {
+         NIR_LOOP_PASS(progress, skip, shader, nir_split_array_vars, nir_var_function_temp);
+         NIR_LOOP_PASS(progress, skip, shader, nir_shrink_vec_array_vars, nir_var_function_temp | nir_var_mem_shared);
+         NIR_LOOP_PASS(progress, skip, shader, nir_opt_copy_prop_vars);
+         NIR_LOOP_PASS(progress, skip, shader, nir_opt_dead_write_vars);
+      }
 
       NIR_LOOP_PASS(_, skip, shader, nir_lower_phis_to_scalar, ac_nir_lower_phis_to_scalar_cb, NULL);
       NIR_LOOP_PASS(progress, skip, shader, nir_opt_copy_prop);
@@ -235,7 +281,8 @@ radv_optimize_nir(struct nir_shader *shader, bool optimize_conservatively)
          NIR_LOOP_PASS(progress, skip, shader, nir_opt_remove_phis);
          NIR_LOOP_PASS(progress, skip, shader, nir_opt_dce);
       }
-      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, shader, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(cf_progress, skip, shader, nir_opt_if, nir_opt_if_optimize_phi_true_false);
+      progress |= cf_progress;
       NIR_LOOP_PASS(progress, skip, shader, nir_opt_cse);
       NIR_LOOP_PASS(progress, skip, shader, nir_opt_uub, &(nir_opt_uub_options){0});
 
@@ -261,11 +308,13 @@ radv_optimize_nir(struct nir_shader *shader, bool optimize_conservatively)
           * which can break all kinds of validation if they aren't removed immediately.
           */
          if (unroll_progess) {
-            progress = true;
+            progress = cf_progress = true;
             NIR_LOOP_PASS(progress, skip, shader, nir_opt_remove_phis);
          }
       }
-   } while (progress && !optimize_conservatively);
+      round++;
+   } while (progress && rounds != RADV_OPTIMIZE_ONCE &&
+            (rounds == RADV_OPTIMIZE_FULL || round < 2 || cf_progress || radv_has_local_vars(shader)));
    _mesa_set_destroy(skip, NULL);
 
    NIR_PASS(progress, shader, nir_opt_shrink_vectors, true);
@@ -282,17 +331,35 @@ radv_optimize_nir(struct nir_shader *shader, bool optimize_conservatively)
    nir_shader_gather_info(shader, entrypoint);
 }
 
+/* Rebuilds the shader so that its instructions are next to each other in memory, in program order.
+ *
+ * Optimizing leaves them scattered between the ones it removed, and nearly all compile time is spent
+ * walking over all instructions of the shader, a few hundred times.
+ */
+void
+radv_compact_nir(struct nir_shader *shader)
+{
+   nir_shader_replace(shader, nir_shader_clone(ralloc_parent(shader), shader));
+}
+
+void
+radv_optimize_nir(struct nir_shader *shader, bool optimize_conservatively)
+{
+   radv_optimize_nir_impl(shader, optimize_conservatively ? RADV_OPTIMIZE_ONCE : RADV_OPTIMIZE_FULL);
+}
+
 void
 radv_optimize_nir_algebraic_early(nir_shader *nir)
 {
    bool progress = true;
    bool had_opt_fp_math_ctrl = false;
+   struct set *skip = _mesa_pointer_set_create(NULL);
    while (progress) {
       progress = false;
-      NIR_PASS(_, nir, nir_opt_copy_prop);
-      NIR_PASS(_, nir, nir_opt_dce);
-      NIR_PASS(_, nir, nir_opt_constant_folding);
-      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_LOOP_PASS(_, skip, nir, nir_opt_copy_prop);
+      NIR_LOOP_PASS(_, skip, nir, nir_opt_dce);
+      NIR_LOOP_PASS(_, skip, nir, nir_opt_constant_folding);
+      NIR_LOOP_PASS(_, skip, nir, nir_opt_cse);
 
       nir_opt_peephole_select_options peephole_select_options = {
          .limit = 8,
@@ -300,19 +367,20 @@ radv_optimize_nir_algebraic_early(nir_shader *nir)
          .expensive_alu_ok = true,
          .discard_ok = true,
       };
-      NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
-      NIR_PASS(_, nir, nir_opt_undef);
-      NIR_PASS(_, nir, nir_opt_phi_to_bool);
-      NIR_PASS(_, nir, nir_opt_generate_bfi);
-      NIR_PASS(progress, nir, nir_opt_remove_phis);
-      NIR_PASS(progress, nir, nir_opt_dead_cf);
-      NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_LOOP_PASS(progress, skip, nir, nir_opt_peephole_select, &peephole_select_options);
+      NIR_LOOP_PASS(_, skip, nir, nir_opt_undef);
+      NIR_LOOP_PASS(_, skip, nir, nir_opt_phi_to_bool);
+      NIR_LOOP_PASS(_, skip, nir, nir_opt_generate_bfi);
+      NIR_LOOP_PASS(progress, skip, nir, nir_opt_remove_phis);
+      NIR_LOOP_PASS(progress, skip, nir, nir_opt_dead_cf);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_algebraic);
 
       if (!had_opt_fp_math_ctrl) {
-         NIR_PASS(progress, nir, nir_opt_fp_math_ctrl);
+         NIR_LOOP_PASS(progress, skip, nir, nir_opt_fp_math_ctrl);
          had_opt_fp_math_ctrl = true;
       }
    }
+   _mesa_set_destroy(skip, NULL);
 }
 
 void
@@ -399,6 +467,48 @@ radv_spirv_nir_debug(void *private_data, enum nir_spirv_debug_level level, size_
    vk_debug_report(debug_data->debug_report, vk_flags[level], debug_data->object, 0, 0, "radv", buffer);
 }
 
+/* Xclipse 530: wave64 runs 32-bit VALU at twice the wave32 rate (RDNA3-style), but buffer and
+ * image atomics go faster at wave32. A compute shader whose work is mostly such atomics (at most
+ * 16 ALU instructions per atomic, counted statically) is compiled at wave32. */
+static bool
+radv_xclipse_atomic_bound(nir_shader *nir)
+{
+   unsigned atomics = 0, alu = 0;
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu) {
+               alu++;
+               continue;
+            }
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            switch (intr->intrinsic) {
+            case nir_intrinsic_deref_atomic:
+            case nir_intrinsic_deref_atomic_swap: {
+               nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+               if (deref && nir_deref_mode_is_one_of(deref, nir_var_mem_ssbo | nir_var_mem_global))
+                  atomics++;
+               break;
+            }
+            case nir_intrinsic_ssbo_atomic:
+            case nir_intrinsic_ssbo_atomic_swap:
+            case nir_intrinsic_global_atomic:
+            case nir_intrinsic_global_atomic_swap:
+            case nir_intrinsic_image_deref_atomic:
+            case nir_intrinsic_image_deref_atomic_swap:
+               atomics++;
+               break;
+            default:
+               break;
+            }
+         }
+      }
+   }
+   return atomics && alu <= 16 * atomics;
+}
+
 static void
 radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info, nir_shader *nir,
                                  const struct radv_shader_stage_key *stage_key, unsigned spirv_version)
@@ -450,6 +560,10 @@ radv_shader_choose_subgroup_size(const struct radv_compiler_info *compiler_info,
          wave_size = 32;
       else if (require_full_subgroups)
          wave_size = 64;
+      else if (default_wave_size == 64 && compiler_info->key.xclipse_cs_atomic_w32 &&
+               nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.uses_wide_subgroup_intrinsics &&
+               !nir->info.cs.has_cooperative_matrix && radv_xclipse_atomic_bound(nir))
+         wave_size = 32;
       else
          wave_size = default_wave_size;
    } else if (nir->info.stage == MESA_SHADER_GEOMETRY &&
@@ -795,6 +909,163 @@ radv_soft_fp64_prelower_pass(nir_shader *nir, nir_shader *lib)
       }
    }
    return progress;
+}
+
+/* ACO turns these into v_add_f64 and friends, which hang every Xclipse. */
+static bool
+radv_is_fp64_reduction(const nir_intrinsic_instr *intr, const void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_reduce && intr->intrinsic != nir_intrinsic_inclusive_scan &&
+       intr->intrinsic != nir_intrinsic_exclusive_scan)
+      return false;
+
+   const nir_op op = nir_intrinsic_reduction_op(intr);
+   return intr->def.bit_size == 64 &&
+          (op == nir_op_fadd || op == nir_op_fmul || op == nir_op_fmin || op == nir_op_fmax);
+}
+
+/* min and max reduce as integers: with the magnitude bits of negative numbers inverted, doubles
+ * order like signed 64-bit integers. NaN takes the identity, so that any number wins over it. */
+static bool
+radv_lower_fp64_minmax_reduction(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (!radv_is_fp64_reduction(intr, NULL))
+      return false;
+
+   const nir_op op = nir_intrinsic_reduction_op(intr);
+   if (op != nir_op_fmin && op != nir_op_fmax)
+      return false;
+
+   const bool is_min = op == nir_op_fmin;
+   const uint64_t inf = 0x7ff0000000000000ull;
+   const uint64_t magnitude = 0x7fffffffffffffffull;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *identity = nir_imm_int64(b, is_min ? inf : ~inf);
+   nir_def *src = intr->src[0].ssa;
+   nir_def *key = nir_ixor(b, src, nir_iand_imm(b, nir_ishr_imm(b, src, 63), magnitude));
+   nir_def *is_nan = nir_ult(b, nir_imm_int64(b, inf), nir_iand_imm(b, src, magnitude));
+   nir_src_rewrite(&intr->src[0], nir_bcsel(b, is_nan, identity, key));
+   nir_intrinsic_set_reduction_op(intr, is_min ? nir_op_imin : nir_op_imax);
+
+   /* The first invocation of an exclusive scan gets the integer identity: bring it to infinity. */
+   b->cursor = nir_after_instr(&intr->instr);
+   nir_def *clamped = is_min ? nir_imin(b, &intr->def, identity) : nir_imax(b, &intr->def, identity);
+   nir_def *res = nir_ixor(b, clamped, nir_iand_imm(b, nir_ishr_imm(b, clamped, 63), magnitude));
+   nir_def_rewrite_uses_after_instr(&intr->def, res, nir_def_instr(res));
+   return true;
+}
+
+/* The value of a lane that holds the result of the neighbouring block of 2^k lanes: the other half
+ * of the pair of blocks (reduce), or its lower half (scan). All lanes must be active. */
+static nir_def *
+radv_fp64_reduction_neighbour(nir_builder *b, nir_def *data, unsigned k, bool scan)
+{
+   if (k == 5) {
+      /* The halves of a wave64. */
+      nir_def *lower = nir_read_invocation(b, data, nir_imm_int(b, 31));
+      if (scan)
+         return lower;
+      nir_def *upper = nir_read_invocation(b, data, nir_imm_int(b, 32));
+      return nir_bcsel(b, nir_ult_imm(b, nir_load_subgroup_invocation(b), 32), upper, lower);
+   }
+
+   /* new lane = ((lane & and) | or) ^ xor */
+   const unsigned size = 1u << k;
+   const unsigned and_mask = scan ? 0x1f & ~(2 * size - 1) : 0x1f;
+   const unsigned or_mask = scan ? size - 1 : 0;
+   const unsigned xor_mask = scan ? 0 : size;
+   const unsigned swizzle = and_mask | or_mask << 5 | xor_mask << 10;
+   return nir_pack_64_2x32_split(
+      b, nir_masked_swizzle_amd(b, nir_unpack_64_2x32_split_x(b, data), .swizzle_mask = swizzle, .fetch_inactive = false),
+      nir_masked_swizzle_amd(b, nir_unpack_64_2x32_split_y(b, data), .swizzle_mask = swizzle, .fetch_inactive = false));
+}
+
+/* Sums and products: a loop that merges pairs of blocks of 1, 2, 4... lanes. Every active lane of a
+ * block holds the block's result (reduce) or the result up to itself (scan), so the last active
+ * lane of a block always has all of it. The loop keeps this to one copy of the software operation,
+ * which radv_lower_soft_fp64 expands afterwards. */
+static bool
+radv_lower_fp64_sum_reduction(nir_builder *b, nir_intrinsic_instr *intr, void *cb_data)
+{
+   if (!radv_is_fp64_reduction(intr, NULL))
+      return false;
+
+   const unsigned ballot_bits = *(const unsigned *)cb_data;
+   const nir_op op = nir_intrinsic_reduction_op(intr);
+   const bool scan = intr->intrinsic != nir_intrinsic_reduce;
+   unsigned rounds = util_logbase2(ballot_bits);
+   if (!scan && nir_intrinsic_cluster_size(intr))
+      rounds = MIN2(rounds, util_logbase2(nir_intrinsic_cluster_size(intr)));
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_variable *data_var = nir_local_variable_create(b->impl, glsl_uint64_t_type(), "fp64_reduction");
+   nir_variable *other_var = nir_local_variable_create(b->impl, glsl_uint64_t_type(), "fp64_reduction_other");
+   nir_variable *k_var = nir_local_variable_create(b->impl, glsl_uint_type(), "fp64_reduction_round");
+
+   nir_def *lane = nir_load_subgroup_invocation(b);
+   nir_def *active = nir_ballot(b, 1, ballot_bits, nir_imm_true(b));
+   nir_def *all = nir_ushr(b, nir_imm_intN_t(b, ~0ull, ballot_bits),
+                           nir_isub_imm(b, ballot_bits, nir_load_subgroup_size(b)));
+   nir_def *full = nir_ieq(b, active, all);
+   nir_store_var(b, data_var, intr->src[0].ssa, 1);
+   nir_store_var(b, k_var, nir_imm_int(b, 0), 1);
+
+   nir_push_loop(b);
+   {
+      nir_def *k = nir_load_var(b, k_var);
+      nir_break_if(b, nir_uge_imm(b, k, rounds));
+      nir_store_var(b, k_var, nir_iadd_imm(b, k, 1), 1);
+
+      nir_def *data = nir_load_var(b, data_var);
+      nir_def *size = nir_ishl(b, nir_imm_int(b, 1), k);
+      nir_def *block = nir_iadd_imm(b, nir_ishl(b, nir_imm_intN_t(b, 1, ballot_bits), size), -1);
+      nir_def *first = nir_iand(b, nir_ixor(b, lane, size), nir_ineg(b, size));
+      nir_def *others = nir_iand(b, active, nir_ishl(b, block, first));
+      nir_def *has_other = nir_ine_imm(b, others, 0);
+      if (scan)
+         has_other = nir_iand(b, has_other, nir_ine_imm(b, nir_iand(b, lane, size), 0));
+
+      nir_push_if(b, full);
+      for (unsigned i = 0; i < rounds; i++) {
+         nir_push_if(b, nir_ieq_imm(b, k, i));
+         nir_store_var(b, other_var, radv_fp64_reduction_neighbour(b, data, i, scan), 1);
+         nir_pop_if(b, NULL);
+      }
+      nir_push_else(b, NULL);
+      nir_store_var(b, other_var, nir_shuffle(b, data, nir_ufind_msb(b, others)), 1);
+      nir_pop_if(b, NULL);
+
+      nir_def *merged = nir_build_alu2(b, op, data, nir_load_var(b, other_var));
+      nir_store_var(b, data_var, nir_bcsel(b, has_other, merged, data), 1);
+   }
+   nir_pop_loop(b, NULL);
+
+   nir_def *res = nir_load_var(b, data_var);
+   if (intr->intrinsic == nir_intrinsic_exclusive_scan) {
+      nir_def *below = nir_iand(b, active, nir_iadd_imm(b, nir_ishl(b, nir_imm_intN_t(b, 1, ballot_bits), lane), -1));
+      nir_def *shifted = nir_shuffle(b, res, nir_ufind_msb(b, below));
+      res = nir_bcsel(b, nir_ine_imm(b, below, 0), shifted, nir_imm_double(b, op == nir_op_fmul ? 1.0 : 0.0));
+   }
+   nir_def_replace(&intr->def, res);
+   return true;
+}
+
+static void
+radv_lower_fp64_reductions(const struct radv_compiler_info *compiler_info, nir_shader *nir,
+                           const nir_lower_subgroups_options *subgroup_options)
+{
+   if (!compiler_info->key.soft_fp64)
+      return;
+
+   unsigned ballot_bits = subgroup_options->ballot_bit_size;
+   bool progress = false;
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, radv_lower_fp64_minmax_reduction, nir_metadata_control_flow, NULL);
+   NIR_PASS(progress, nir, nir_shader_intrinsics_pass, radv_lower_fp64_sum_reduction, nir_metadata_none, &ballot_bits);
+   if (progress) {
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_lower_subgroups, subgroup_options);
+   }
 }
 
 static void
@@ -1211,7 +1482,14 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
       NIR_PASS(_, nir, nir_opt_find_array_copies);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 
-      radv_optimize_nir(nir, false);
+      /* Every graphics and compute stage goes through radv_optimize_nir() again after linking or
+       * lowering, which finishes what is left. Control flow has to be done before the lowering, or
+       * some shaders get longer. The rest can wait: a large shader needs up to eleven rounds, and the
+       * last ones change next to nothing.
+       */
+      radv_optimize_nir_impl(nir, mesa_shader_stage_is_rt(nir->info.stage) ? RADV_OPTIMIZE_FULL : RADV_OPTIMIZE_PARTIAL);
+
+      radv_compact_nir(nir);
 
       NIR_PASS(_, nir, nir_opt_scalar_array_vars_to_vec, nir_var_function_temp | nir_var_mem_shared);
 
@@ -1235,6 +1513,7 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct 
    if (lower_flrp != 0)
       NIR_PASS(progress, nir, nir_lower_flrp, lower_flrp, false /* always precise */);
 
+   radv_lower_fp64_reductions(compiler_info, nir, &lower_subgroup_options);
    radv_lower_soft_fp64(compiler_info, nir);
 
    if (stage->key.descriptor_heap) {
@@ -2541,6 +2820,14 @@ radv_precompute_registers_hw_fs(struct radv_device *device, struct radv_shader *
                            16, &pdev->info);
       }
 
+      /* A group of pixel shader waves shares its extra LDS on the Xclipse 950. With LDS_GROUP_SIZE = 1, the value
+       * of the preamble, shaders with extra LDS hang there (ray queries). The vendor writes the register for every
+       * pixel shader too, with 0 if there is extra LDS. It never writes it on the 960, where 1 is untested. It
+       * keeps 1 on the 920, and that works.
+       */
+      if (pdev->info.xclipse_model == AC_XCLIPSE_950 || pdev->info.xclipse_model == AC_XCLIPSE_960)
+         regs->ps.spi_shader_pgm_rsrc3_ps = ac_get_spi_shader_pgm_rsrc3_ps(&pdev->info, shader->config.lds_size > 0);
+
       if (pdev->info.gfx_level >= GFX9 && pdev->info.gfx_level < GFX11)
          regs->ps.pa_sc_shader_control = S_028C40_LOAD_COLLISION_WAVEID(info->ps.pops);
    }
@@ -2961,7 +3248,8 @@ radv_postprocess_binary_config(const struct radv_compiler_info *compiler_info, s
          config->rsrc1 |= S_00B028_MEM_ORDERED(config->mem_ordered);
       config->rsrc1 |= S_00B028_LOAD_PROVOKING_VTX(info->ps.load_provoking_vtx);
       config->rsrc2 |= S_00B02C_SHARED_VGPR_CNT(num_shared_vgpr_blocks) | S_00B02C_EXCP_EN(excp_en) |
-                       S_00B02C_LOAD_COLLISION_WAVEID(info->ps.pops && gfx_level < GFX11);
+                       S_00B02C_LOAD_COLLISION_WAVEID(info->ps.pops && gfx_level < GFX11) |
+                       S_00B02C_EXTRA_LDS_SIZE(lds_alloc);
       break;
    case MESA_SHADER_GEOMETRY:
       if (gfx_level >= GFX10 && gfx_level <= GFX11_7)
@@ -3275,9 +3563,37 @@ radv_xclipse_prologue_size(const struct radv_physical_device *pdev)
    return cached ? sizeof(radv_xclipse_prologue) : 0;
 }
 
+/* Games with thousands of large pipelines kept every shader twice, in the arena and as the binary that
+ * pipeline caches serialize (about 76 KiB per shader in a D3D12 title). The arena is mapped for as long as
+ * the shader lives, so a cache can read the code from there: slower, but it does that once per shader.
+ */
+static void
+radv_shader_drop_host_code(const struct radv_device *device, struct radv_shader *shader)
+{
+   if (device->shader_use_invisible_vram || shader->binary->type != RADV_BINARY_TYPE_LEGACY)
+      return;
+
+   struct radv_shader_binary_legacy *bin = (struct radv_shader_binary_legacy *)shader->binary;
+   const size_t kept = sizeof(*bin) + bin->stats_size;
+
+   /* Debug output (IR, disassembly) follows the code: keep the whole binary then. */
+   if (bin->base.total_size != kept + bin->code_size)
+      return;
+
+   void *binary = realloc(bin, kept);
+   if (binary)
+      shader->binary = binary;
+   shader->code_only_in_arena = true;
+}
+
 bool
 radv_shader_get_code(struct radv_device *device, const struct radv_shader *shader, void *dest_ptr)
 {
+   if (shader->code_only_in_arena) {
+      memcpy(dest_ptr, shader->alloc->arena->ptr + shader->alloc->offset, shader->code_size);
+      return true;
+   }
+
    if (shader->binary->type == RADV_BINARY_TYPE_RTLD) {
 #if !defined(USE_LIBELF)
       return false;
@@ -3682,6 +3998,8 @@ radv_shader_create_uncached(struct radv_device *device, const struct radv_shader
       goto out;
    }
 
+   radv_shader_drop_host_code(device, shader);
+
    /* Precompute register values for faster emission. */
    radv_precompute_registers(device, shader);
 
@@ -4048,7 +4366,9 @@ radv_aco_fill_compiler_options(struct aco_compiler_options *aco_info, const stru
    aco_info->no_permlane64 = compiler_info->hw.gfx11_isa;
    aco_info->ldsdir_valu_drain = compiler_info->hw.gfx11_isa;
    aco_info->vcmpx_exec_war = compiler_info->hw.gfx11_isa;
+   aco_info->dpp_fi_valu_drain = compiler_info->hw.dpp_fi_valu_drain;
    aco_info->gfx10_global_offsets = compiler_info->hw.gfx11_isa;
+   aco_info->scratch_needs_address = compiler_info->hw.gfx11_isa;
    aco_info->swizzle_no_idxen = compiler_info->hw.gfx11_isa;
    /* Set per shader in shader_compile(): RADV's own shaders only. */
    aco_info->device_scope_dlc = false;

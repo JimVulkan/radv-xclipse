@@ -442,7 +442,7 @@ can_remove_branch(branch_ctx& ctx, Block& block, Pseudo_branch_instruction* bran
             else
                est_cycles = num_scalar * 4 + num_vector * 4;
 
-            if (est_cycles > 16)
+            if (est_cycles > (branch->mostly_taken ? 4 : 16))
                return false;
          }
       }

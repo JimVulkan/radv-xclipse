@@ -992,6 +992,20 @@ is_nop_copy(Instruction* instr)
 }
 
 bool
+can_rewrite_def(pr_opt_ctx& ctx, Instruction* instr, unsigned def_idx, PhysReg reg)
+{
+   if (reg == m0 && !can_write_m0(instr))
+      return false;
+
+   const aco_alu_opcode_info& opcode_info = instr_info.alu_opcode_infos[(int)instr->opcode];
+   fixed_reg fixed = opcode_info.get_def_fixed_reg(instr, ctx.program->gfx_level, def_idx);
+   if (fixed != not_fixed && reg != instr->definitions[def_idx].physReg())
+      return false;
+
+   return def_idx >= get_tied_defs(instr).size();
+}
+
+bool
 try_optimize_branching_sequence(pr_opt_ctx& ctx, aco_ptr<Instruction>& exec_copy)
 {
    /* Try to optimize the branching sequence at the end of a block.
@@ -1096,10 +1110,12 @@ try_optimize_branching_sequence(pr_opt_ctx& ctx, aco_ptr<Instruction>& exec_copy
     * Note, VOPC implicitly contains "& exec" because it yields zero on inactive lanes.
     * Additionally, when value is copied as-is, also allow SALU and parallelcopies.
     */
-   const bool can_reassign =
+   bool can_reassign =
       vopc || (exec_copy->opcode == aco_opcode::p_parallelcopy &&
                (exec_val->isSALU() || exec_val->opcode == aco_opcode::p_parallelcopy ||
                 exec_val->opcode == aco_opcode::p_create_vector));
+
+   can_reassign &= vopc || can_rewrite_def(ctx, exec_val, 0, exec);
 
    /* The reassignment is not worth it when both the original exec needs to be copied
     * and the new exec copy can't be removed. In this case we'd end up with more instructions.
@@ -1112,6 +1128,15 @@ try_optimize_branching_sequence(pr_opt_ctx& ctx, aco_ptr<Instruction>& exec_copy
       Instruction* instr = ctx.current_block->instructions[i].get();
       if (instr && needs_exec_mask(instr) && !is_nop_copy(instr))
          return false;
+
+      /* Uses of the mask are rewritten to exec below. SMEM cannot encode exec, and lane accesses
+       * and memory instructions are not worth a closer look. */
+      if (instr && !instr->isSALU() && !instr->isPseudo() && !instr->isBranch()) {
+         for (const Operand& op : instr->operands) {
+            if (op.isTemp() && op.getTemp() == exec_copy_op.getTemp())
+               return false;
+         }
+      }
 
       /* If the successor has phis, copies might have to be inserted at p_logical_end. */
       if (instr && instr->opcode == aco_opcode::p_logical_end &&
@@ -1209,13 +1234,13 @@ try_optimize_branching_sequence(pr_opt_ctx& ctx, aco_ptr<Instruction>& exec_copy
    if (can_remove_copy) {
       /* Remove the copy. */
       exec_copy.reset();
-      ctx.uses[exec_temp.id()]--;
    } else {
       /* Reassign the copy to write the register of the original value. */
       exec_copy.reset(create_instruction(aco_opcode::p_parallelcopy, Format::PSEUDO, 1, 1));
       exec_copy->definitions[0] = exec_wr_def;
       exec_copy->operands[0] = Operand(exec, ctx.program->lane_mask);
    }
+   ctx.uses[exec_temp.id()]--;
 
    if (save_original_exec) {
       /* Insert a new instruction that saves the original exec before it is overwritten.

@@ -480,6 +480,19 @@ gfx6_init_graphics_preamble_state(const struct ac_preamble_state *state,
    }
 }
 
+/* GFX10-11.5. extra_lds: the pixel shader has extra LDS and can't share it between two waves. */
+uint32_t
+ac_get_spi_shader_pgm_rsrc3_ps(const struct radeon_info *info, bool extra_lds)
+{
+   const unsigned cu_mask_ps = info->gfx_level >= GFX10_3 ? ac_gfx103_get_cu_mask_ps(info) : ~0u;
+   const bool lds_group = info->gfx_level >= GFX11 || (ac_xclipse_spi11(info) & AC_XCLIPSE_SPI11_PS_LDS_GROUP);
+
+   return ac_apply_cu_en(S_00B01C_CU_EN(cu_mask_ps) |
+                         S_00B01C_WAVE_LIMIT_GFX7(0x3F) |
+                         S_00B01C_LDS_GROUP_SIZE_GFX11(lds_group && !extra_lds),
+                         C_00B01C_CU_EN, 0, info);
+}
+
 static void
 gfx10_init_graphics_preamble_state(const struct ac_preamble_state *state,
                                   struct ac_pm4_state *pm4)
@@ -533,13 +546,7 @@ gfx10_init_graphics_preamble_state(const struct ac_preamble_state *state,
       htile_read_policy = cache_no_alloc;
    }
 
-   const unsigned cu_mask_ps = info->gfx_level >= GFX10_3 ? ac_gfx103_get_cu_mask_ps(info) : ~0u;
-   ac_pm4_set_reg(pm4, R_00B01C_SPI_SHADER_PGM_RSRC3_PS,
-                  ac_apply_cu_en(S_00B01C_CU_EN(cu_mask_ps) |
-                                 S_00B01C_WAVE_LIMIT_GFX7(0x3F) |
-                                 S_00B01C_LDS_GROUP_SIZE_GFX11(info->gfx_level >= GFX11 ||
-                                                               (ac_xclipse_spi11(info) & AC_XCLIPSE_SPI11_PS_LDS_GROUP)),
-                                 C_00B01C_CU_EN, 0, info));
+   ac_pm4_set_reg(pm4, R_00B01C_SPI_SHADER_PGM_RSRC3_PS, ac_get_spi_shader_pgm_rsrc3_ps(info, false));
    ac_pm4_set_reg(pm4, R_00B0C0_SPI_SHADER_REQ_CTRL_PS,
                   S_00B0C0_SOFT_GROUPING_EN(1) |
                   S_00B0C0_NUMBER_OF_REQUESTS_PER_CU(4 - 1));

@@ -11,6 +11,7 @@
 #include "radv_cs.h"
 #include "radv_entrypoints.h"
 #include "radv_pipeline_rt.h"
+#include "radv_queue.h"
 #include "radv_shader_object.h"
 
 #include "ac_rgp.h"
@@ -27,6 +28,15 @@
  * implementation which is already quite complicated.
  */
 #define MAX_SEQUENCES_PER_IB 65536
+
+/* The IB size in PKT3_INDIRECT_BUFFER has 20 bits. */
+#define MAX_DW_PER_IB 0xfff00
+
+/* Xclipse task/mesh emulation: the DWORDs of one generated draw, see dgc_xclipse_emit_task_draw and
+ * dgc_xclipse_emit_mesh_draw. */
+#define DGC_XCLIPSE_TASK_DRAW_DW 51
+#define DGC_XCLIPSE_TASK_PASS_DW 35
+#define DGC_XCLIPSE_MESH_DRAW_DW 10
 
 /* The DGC command buffer layout is quite complex, here's some explanations:
  *
@@ -113,7 +123,7 @@ radv_dgc_trailer_cmdbuf_size(const struct radv_device *device, enum amd_ip_type 
 }
 
 static bool
-radv_dgc_use_ib_chaining(uint32_t sequences_count)
+radv_dgc_use_ib_chaining(uint32_t sequences_count, uint32_t cmd_stride)
 {
    /* Use IB chaining when the number of sequences is too high because the maximum number of DWORDS
     * per IB is limited by the hw. This limit is arbitrary and could be more optimal. Though in
@@ -123,16 +133,12 @@ radv_dgc_use_ib_chaining(uint32_t sequences_count)
     * to chain the next one. Except for the last sequence which emits the "jump to trailer" when on
     * compute queue or only padding when on graphics queue.
     */
-   return sequences_count >= MAX_SEQUENCES_PER_IB;
+   return sequences_count >= MAX_SEQUENCES_PER_IB || (uint64_t)cmd_stride * sequences_count > MAX_DW_PER_IB * 4ull;
 }
 
 static bool
 radv_dgc_use_preamble(const VkGeneratedCommandsInfoEXT *pGeneratedCommandsInfo)
 {
-   /* Use a preamble with IB chaining to determine the cmdbuf execution size dynamically. */
-   if (radv_dgc_use_ib_chaining(pGeneratedCommandsInfo->maxSequenceCount))
-      return true;
-
    /* Heuristic on when the overhead for the preamble (i.e. double jump) is worth it. Obviously
     * a bit of a guess as it depends on the actual count which we don't know. */
    return pGeneratedCommandsInfo->sequenceCountAddress != 0 && pGeneratedCommandsInfo->maxSequenceCount >= 64;
@@ -319,9 +325,29 @@ radv_get_sequence_size_compute(const struct radv_indirect_command_layout *layout
    }
 }
 
+static bool
+radv_dgc_is_xclipse_mesh(const struct radv_indirect_command_layout *layout)
+{
+   const struct radv_device *device = container_of(layout->vk.base.device, struct radv_device, vk);
+
+   return radv_device_physical(device)->xclipse_taskmesh_emul &&
+          (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_DRAW_MESH));
+}
+
+bool
+radv_dgc_prepare_at_execute(const struct radv_indirect_command_layout *layout)
+{
+   /* Xclipse has no packet for a mesh draw with a count, so the prepare shader reads the draw
+    * parameters, which the application may still write between preprocess and execute.
+    */
+   return !(layout->vk.usage & VK_INDIRECT_COMMANDS_LAYOUT_USAGE_EXPLICIT_PREPROCESS_BIT_EXT) ||
+          (radv_dgc_is_xclipse_mesh(layout) && layout->vk.draw_count);
+}
+
 static void
 radv_get_sequence_size_graphics(const struct radv_indirect_command_layout *layout, const void *pNext,
-                                uint32_t *cmd_size, uint32_t *ace_cmd_size, uint32_t *upload_size)
+                                uint32_t xclipse_draw_count, uint32_t xclipse_task_passes, uint32_t *cmd_size,
+                                uint32_t *ace_cmd_size, uint32_t *upload_size)
 {
    const struct radv_device *device = container_of(layout->vk.base.device, struct radv_device, vk);
    const struct radv_physical_device *pdev = radv_device_physical(device);
@@ -347,7 +373,13 @@ radv_get_sequence_size_graphics(const struct radv_indirect_command_layout *layou
       *cmd_size += (3 + 3 + 2) * 4;
    }
 
-   if (layout->vk.draw_count) {
+   if (radv_dgc_is_xclipse_mesh(layout)) {
+      const bool has_task = !!radv_dgc_get_shader(pipeline_info, eso_info, MESA_SHADER_TASK);
+      const uint32_t draw_dw = has_task ? DGC_XCLIPSE_TASK_DRAW_DW + xclipse_task_passes * DGC_XCLIPSE_TASK_PASS_DW
+                                        : DGC_XCLIPSE_MESH_DRAW_DW;
+
+      *cmd_size += xclipse_draw_count * draw_dw * 4;
+   } else if (layout->vk.draw_count) {
       if (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_DRAW_MESH)) {
          const struct radv_shader *task_shader = radv_dgc_get_shader(pipeline_info, eso_info, MESA_SHADER_TASK);
 
@@ -466,7 +498,8 @@ radv_get_sequence_size_rt(const struct radv_indirect_command_layout *layout, con
 
 static void
 radv_get_sequence_size(const struct radv_indirect_command_layout *layout, const struct radv_indirect_execution_set *ies,
-                       const void *pNext, uint32_t *cmd_size, uint32_t *ace_cmd_size, uint32_t *upload_size)
+                       const void *pNext, uint32_t xclipse_draw_count, uint32_t xclipse_task_passes,
+                       uint32_t *cmd_size, uint32_t *ace_cmd_size, uint32_t *upload_size)
 {
    const struct radv_device *device = container_of(layout->vk.base.device, struct radv_device, vk);
    const VkGeneratedCommandsPipelineInfoEXT *pipeline_info =
@@ -531,7 +564,14 @@ radv_get_sequence_size(const struct radv_indirect_command_layout *layout, const 
    } else if (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_RT)) {
       radv_get_sequence_size_rt(layout, pNext, cmd_size, upload_size);
    } else {
-      radv_get_sequence_size_graphics(layout, pNext, cmd_size, ace_cmd_size, upload_size);
+      radv_get_sequence_size_graphics(layout, pNext, xclipse_draw_count, xclipse_task_passes, cmd_size, ace_cmd_size,
+                                      upload_size);
+   }
+
+   /* The emulated task shader runs on the main command stream. */
+   if (radv_dgc_is_xclipse_mesh(layout)) {
+      *cmd_size += *ace_cmd_size;
+      *ace_cmd_size = 0;
    }
 }
 
@@ -539,6 +579,11 @@ struct dgc_cmdbuf_layout {
    bool use_preamble;
    bool use_ib_chaining;
    uint32_t alloc_size;
+
+   /* Xclipse task/mesh emulation: draws per sequence, and passes of a task draw that does not fit in
+    * the ring behind the draws before it. */
+   uint32_t xclipse_draw_count;
+   uint32_t xclipse_task_passes;
 
    uint32_t main_trailer_offset;
    uint32_t main_preamble_offset;
@@ -559,19 +604,29 @@ struct dgc_cmdbuf_layout {
    uint32_t upload_size;
 };
 
+/* Up to this many generated task draws, there is space for 8 passes per draw, otherwise for 2. */
+#define DGC_XCLIPSE_MAX_DRAWS_8_PASSES 1024
+
 static void
-get_dgc_cmdbuf_layout(const struct radv_device *device, const struct radv_indirect_command_layout *dgc_layout,
-                      const struct radv_indirect_execution_set *ies, const void *pNext, uint32_t sequences_count,
-                      bool use_preamble, struct dgc_cmdbuf_layout *layout)
+compute_dgc_cmdbuf_layout(const struct radv_device *device, const struct radv_indirect_command_layout *dgc_layout,
+                          const struct radv_indirect_execution_set *ies, const void *pNext, uint32_t sequences_count,
+                          uint32_t xclipse_draw_count, bool use_preamble, struct dgc_cmdbuf_layout *layout)
 {
    uint32_t offset = 0;
 
    memset(layout, 0, sizeof(*layout));
 
-   radv_get_sequence_size(dgc_layout, ies, pNext, &layout->main_cmd_stride, &layout->ace_cmd_stride,
-                          &layout->upload_stride);
+   if (radv_dgc_is_xclipse_mesh(dgc_layout)) {
+      layout->xclipse_draw_count = xclipse_draw_count;
+      layout->xclipse_task_passes =
+         (uint64_t)sequences_count * xclipse_draw_count <= DGC_XCLIPSE_MAX_DRAWS_8_PASSES ? 8 : 2;
+   }
 
-   layout->use_ib_chaining = radv_dgc_use_ib_chaining(sequences_count);
+   radv_get_sequence_size(dgc_layout, ies, pNext, layout->xclipse_draw_count, layout->xclipse_task_passes,
+                          &layout->main_cmd_stride, &layout->ace_cmd_stride, &layout->upload_stride);
+
+   layout->use_ib_chaining =
+      radv_dgc_use_ib_chaining(sequences_count, MAX2(layout->main_cmd_stride, layout->ace_cmd_stride));
    if (layout->use_ib_chaining) {
       layout->main_cmd_stride = radv_align_cmdbuf(
          device, radv_pad_cmdbuf(device, layout->main_cmd_stride + PKT3_INDIRECT_BUFFER_BYTES, AMD_IP_GFX), AMD_IP_GFX);
@@ -581,7 +636,8 @@ get_dgc_cmdbuf_layout(const struct radv_device *device, const struct radv_indire
          AMD_IP_COMPUTE);
    }
 
-   layout->use_preamble = use_preamble;
+   /* Use a preamble with IB chaining to determine the cmdbuf execution size dynamically. */
+   layout->use_preamble = use_preamble || layout->use_ib_chaining;
    if (layout->use_preamble) {
       layout->main_preamble_size = radv_dgc_preamble_cmdbuf_size(device, AMD_IP_GFX);
       layout->ace_preamble_size = radv_dgc_preamble_cmdbuf_size(device, AMD_IP_COMPUTE);
@@ -633,6 +689,59 @@ get_dgc_cmdbuf_layout(const struct radv_device *device, const struct radv_indire
    layout->alloc_size = offset;
 }
 
+static void
+get_dgc_cmdbuf_layout(const struct radv_device *device, const struct radv_indirect_command_layout *dgc_layout,
+                      const struct radv_indirect_execution_set *ies, const void *pNext, uint32_t sequences_count,
+                      uint32_t max_draw_count, uint64_t preprocess_size, bool use_preamble,
+                      struct dgc_cmdbuf_layout *layout)
+{
+   uint32_t draw_count = 1;
+
+   if (radv_dgc_is_xclipse_mesh(dgc_layout) && dgc_layout->vk.draw_count) {
+      const bool has_task =
+         !!radv_dgc_get_shader(vk_find_struct_const(pNext, GENERATED_COMMANDS_PIPELINE_INFO_EXT),
+                               vk_find_struct_const(pNext, GENERATED_COMMANDS_SHADER_INFO_EXT), MESA_SHADER_TASK);
+
+      /* A sequence has to fit in one IB. */
+      draw_count = MIN2(max_draw_count, has_task ? 7000 : 100000);
+   }
+
+   compute_dgc_cmdbuf_layout(device, dgc_layout, ies, pNext, sequences_count, draw_count, use_preamble, layout);
+
+   if (draw_count <= 1 || layout->alloc_size <= preprocess_size)
+      return;
+
+   /* The application has asked for the size with a smaller maxDrawCount (CTS does). No sequence has more
+    * draws than that, so use the largest count that fits instead of writing past the buffer. The size
+    * grows with the count, except where the number of passes changes.
+    */
+   const uint32_t split = MIN2(draw_count, DGC_XCLIPSE_MAX_DRAWS_8_PASSES / MAX2(sequences_count, 1));
+   const uint32_t ranges[2][2] = {{split + 1, draw_count}, {1, split}};
+
+   for (unsigned i = 0; i < ARRAY_SIZE(ranges); i++) {
+      uint32_t lo = ranges[i][0], hi = ranges[i][1], best = 0;
+
+      while (lo <= hi) {
+         const uint32_t mid = lo + (hi - lo) / 2;
+
+         compute_dgc_cmdbuf_layout(device, dgc_layout, ies, pNext, sequences_count, mid, use_preamble, layout);
+         if (layout->alloc_size <= preprocess_size) {
+            best = mid;
+            lo = mid + 1;
+         } else {
+            hi = mid - 1;
+         }
+      }
+
+      if (best) {
+         compute_dgc_cmdbuf_layout(device, dgc_layout, ies, pNext, sequences_count, best, use_preamble, layout);
+         return;
+      }
+   }
+
+   compute_dgc_cmdbuf_layout(device, dgc_layout, ies, pNext, sequences_count, 0, use_preamble, layout);
+}
+
 static uint32_t
 radv_get_indirect_cmdbuf_size(const VkGeneratedCommandsInfoEXT *pGeneratedCommandsInfo, enum amd_ip_type ip_type)
 {
@@ -643,10 +752,11 @@ radv_get_indirect_cmdbuf_size(const VkGeneratedCommandsInfoEXT *pGeneratedComman
    const uint32_t sequences_count = pGeneratedCommandsInfo->maxSequenceCount;
    struct dgc_cmdbuf_layout cmdbuf_layout;
 
-   get_dgc_cmdbuf_layout(device, layout, ies, pGeneratedCommandsInfo->pNext, sequences_count, use_preamble,
+   get_dgc_cmdbuf_layout(device, layout, ies, pGeneratedCommandsInfo->pNext, sequences_count,
+                         pGeneratedCommandsInfo->maxDrawCount, pGeneratedCommandsInfo->preprocessSize, use_preamble,
                          &cmdbuf_layout);
 
-   if (use_preamble)
+   if (cmdbuf_layout.use_preamble)
       return ip_type == AMD_IP_GFX ? cmdbuf_layout.main_preamble_size : cmdbuf_layout.ace_preamble_size;
 
    return ip_type == AMD_IP_GFX ? cmdbuf_layout.main_size : cmdbuf_layout.ace_size;
@@ -662,7 +772,8 @@ radv_get_indirect_cmdbuf_offset(const VkGeneratedCommandsInfoEXT *pGeneratedComm
    const uint32_t sequences_count = pGeneratedCommandsInfo->maxSequenceCount;
    struct dgc_cmdbuf_layout cmdbuf_layout;
 
-   get_dgc_cmdbuf_layout(device, layout, ies, pGeneratedCommandsInfo->pNext, sequences_count, use_preamble,
+   get_dgc_cmdbuf_layout(device, layout, ies, pGeneratedCommandsInfo->pNext, sequences_count,
+                         pGeneratedCommandsInfo->maxDrawCount, pGeneratedCommandsInfo->preprocessSize, use_preamble,
                          &cmdbuf_layout);
 
    return ip_type == AMD_IP_GFX ? cmdbuf_layout.main_preamble_offset : cmdbuf_layout.ace_preamble_offset;
@@ -678,7 +789,8 @@ radv_get_indirect_trailer_offset(const VkGeneratedCommandsInfoEXT *pGeneratedCom
    const uint32_t sequences_count = pGeneratedCommandsInfo->maxSequenceCount;
    struct dgc_cmdbuf_layout cmdbuf_layout;
 
-   get_dgc_cmdbuf_layout(device, layout, ies, pGeneratedCommandsInfo->pNext, sequences_count, use_preamble,
+   get_dgc_cmdbuf_layout(device, layout, ies, pGeneratedCommandsInfo->pNext, sequences_count,
+                         pGeneratedCommandsInfo->maxDrawCount, pGeneratedCommandsInfo->preprocessSize, use_preamble,
                          &cmdbuf_layout);
 
    const uint32_t offset = ip_type == AMD_IP_GFX ? cmdbuf_layout.main_trailer_offset : cmdbuf_layout.ace_trailer_offset;
@@ -738,6 +850,7 @@ struct radv_dgc_params {
    uint32_t sequence_count;
    uint64_t sequence_count_addr;
    uint64_t stream_addr;
+   uint64_t xclipse_draw_ring_va;
 
    uint8_t queue_family;
    uint8_t use_preamble;
@@ -752,6 +865,7 @@ struct radv_dgc_params {
 
    /* task/mesh info */
    uint8_t has_task_shader;
+   uint8_t xclipse_task_passes;
    uint16_t mesh_ring_entry_sgpr;
    uint8_t linear_dispatch_en;
    uint16_t task_ring_entry_sgpr;
@@ -789,6 +903,7 @@ struct radv_dgc_params {
    uint8_t predication_type;
    uint64_t predication_va;
 };
+static_assert(sizeof(struct radv_dgc_params) <= MAX_PUSH_CONSTANTS_SIZE, "radv_dgc_params is too large");
 
 enum {
    DGC_USES_DRAWID = 1u << 14,
@@ -1060,7 +1175,7 @@ dgc_emit_padding(struct dgc_cmdbuf *cs, nir_def *cmd_buf_offset, nir_def *size)
       nir_break_if(b, nir_ieq(b, curr_offset, size));
 
       nir_def *packet_size = nir_isub(b, size, curr_offset);
-      packet_size = nir_umin(b, size, nir_imm_int(b, MAX_PACKET_WORDS * 4));
+      packet_size = nir_umin(b, packet_size, nir_imm_int(b, MAX_PACKET_WORDS * 4));
 
       nir_def *len = nir_ushr_imm(b, packet_size, 2);
       len = nir_iadd_imm(b, len, -2);
@@ -2229,6 +2344,7 @@ dgc_emit_dispatch(struct dgc_cmdbuf *cs, nir_def *stream_addr, nir_def *sequence
 static void
 dgc_emit_userdata_mesh(struct dgc_cmdbuf *cs, nir_def *x, nir_def *y, nir_def *z, nir_def *drawid)
 {
+   const struct radv_physical_device *pdev = radv_device_physical(cs->dev);
    nir_builder *b = cs->b;
 
    nir_def *vtx_base_sgpr = load_param16(b, vtx_base_sgpr);
@@ -2236,6 +2352,18 @@ dgc_emit_userdata_mesh(struct dgc_cmdbuf *cs, nir_def *x, nir_def *y, nir_def *z
 
    nir_def *has_grid_size = nir_test_mask(b, vtx_base_sgpr, DGC_USES_GRID_SIZE);
    nir_def *has_drawid = nir_test_mask(b, vtx_base_sgpr, DGC_USES_DRAWID);
+
+   if (pdev->xclipse_taskmesh_emul) {
+      /* Always a grid, packed into two user SGPRs (see radv_emit_userdata_mesh). */
+      dgc_cs_begin(cs);
+      dgc_cs_emit(nir_pkt3(b, PKT3_SET_SH_REG, nir_bcsel(b, has_drawid, nir_imm_int(b, 3), nir_imm_int(b, 2))));
+      dgc_cs_emit(nir_iand_imm(b, vtx_base_sgpr, 0x3FFF));
+      dgc_cs_emit(nir_ior(b, x, nir_ishl_imm(b, y, 16)));
+      dgc_cs_emit(z);
+      dgc_cs_emit(nir_bcsel(b, has_drawid, drawid, nir_imm_int(b, PKT3_NOP_PAD)));
+      dgc_cs_end();
+      return;
+   }
 
    nir_push_if(b, nir_ior(b, has_grid_size, has_drawid));
    {
@@ -2422,7 +2550,7 @@ dgc_emit_draw_mesh_tasks_with_count_gfx(struct dgc_cmdbuf *cs, nir_def *stream_a
 }
 
 static void
-dgc_emit_userdata_task(struct dgc_cmdbuf *ace_cs, nir_def *x, nir_def *y, nir_def *z)
+dgc_emit_userdata_task(struct dgc_cmdbuf *ace_cs, nir_def *x, nir_def *y, nir_def *z, nir_def *drawid)
 {
    nir_builder *b = ace_cs->b;
 
@@ -2445,10 +2573,225 @@ dgc_emit_userdata_task(struct dgc_cmdbuf *ace_cs, nir_def *x, nir_def *y, nir_de
       dgc_cs_begin(ace_cs);
       dgc_cs_emit_imm(PKT3(PKT3_SET_SH_REG, 1, 0));
       dgc_cs_emit(draw_id_sgpr);
-      dgc_cs_emit_imm(0);
+      dgc_cs_emit(drawid);
       dgc_cs_end();
    }
    nir_pop_if(b, NULL);
+}
+
+/* Xclipse task/mesh emulation: one direct mesh draw. */
+static void
+dgc_xclipse_emit_mesh_draw(struct dgc_cmdbuf *cs, nir_def *x, nir_def *y, nir_def *z, nir_def *drawid)
+{
+   nir_builder *b = cs->b;
+
+   dgc_emit_userdata_mesh(cs, x, y, z, drawid);
+   dgc_emit_instance_count(cs, nir_imm_int(b, 1));
+   dgc_emit_draw_index_auto(cs, nir_imul(b, x, nir_imul(b, y, z)));
+}
+
+/* Dispatch the task shader, make its output visible to the CP and draw the mesh workgroups. */
+static void
+dgc_xclipse_emit_task_dispatch(struct dgc_cmdbuf *cs, nir_def *x, nir_def *y, nir_def *z, nir_def *drawid)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(cs->dev);
+   const uint32_t initiator = cs->dev->dispatch_initiator | S_00B800_FORCE_START_AT_000(1);
+   const uint32_t max_entries = pdev->task_info.num_entries - 1;
+   nir_builder *b = cs->b;
+
+   nir_def *is_wave32 = nir_ieq_imm(b, load_param8(b, wave32), 1);
+   nir_def *vtx_base_sgpr = load_param16(b, vtx_base_sgpr);
+   nir_def *base_reg = nir_iand_imm(b, vtx_base_sgpr, 0x3FFF);
+   nir_def *ring_va = load_param64(b, xclipse_draw_ring_va);
+   nir_def *count_va = nir_iadd_imm(b, ring_va, max_entries * AC_TASK_DRAW_ENTRY_BYTES);
+
+   {
+      dgc_cs_begin(cs);
+      dgc_cs_emit_imm(PKT3(PKT3_DISPATCH_DIRECT, 3, 0) | PKT3_SHADER_TYPE_S(1));
+      dgc_cs_emit(x);
+      dgc_cs_emit(y);
+      dgc_cs_emit(z);
+      dgc_cs_emit(nir_bcsel(b, is_wave32, nir_imm_int(b, initiator | S_00B800_CS_W32_EN(1)), nir_imm_int(b, initiator)));
+
+      dgc_cs_emit_imm(PKT3(PKT3_EVENT_WRITE, 0, 0));
+      dgc_cs_emit_imm(EVENT_TYPE(V_028A90_CS_PARTIAL_FLUSH) | EVENT_INDEX(4));
+
+      dgc_cs_emit_imm(PKT3(PKT3_ACQUIRE_MEM, 6, 0));
+      dgc_cs_emit_imm(S_581A_ENGINE_SEL(V_581A_PREFETCH_PARSER));
+      dgc_cs_emit_imm(0xffffffff);
+      dgc_cs_emit_imm(pdev->info.gfx_level >= GFX11 ? 0xffffff : 0xff);
+      dgc_cs_emit_imm(0);
+      dgc_cs_emit_imm(0);
+      dgc_cs_emit_imm(0x0000000A);
+      dgc_cs_emit_imm(S_587_GLK_INV(1) | S_587_GLV_INV(1) | S_587_GL1_INV(1));
+      dgc_cs_end();
+   }
+
+   {
+      dgc_cs_begin(cs);
+      dgc_cs_emit_imm(PKT3(PKT3_DRAW_INDIRECT_MULTI, 8, 0));
+      dgc_cs_emit_imm(0);
+      dgc_cs_emit(base_reg);
+      dgc_cs_emit(nir_iadd_imm(b, base_reg, 1));
+      dgc_cs_emit(nir_ior_imm(b, load_param16(b, mesh_ring_entry_sgpr),
+                              S_2C4_DRAW_INDEX_ENABLE(1) | S_2C4_COUNT_INDIRECT_ENABLE(1)));
+      dgc_cs_emit_imm(max_entries);
+      dgc_cs_emit(nir_unpack_64_2x32_split_x(b, count_va));
+      dgc_cs_emit(nir_unpack_64_2x32_split_y(b, count_va));
+      dgc_cs_emit_imm(AC_TASK_DRAW_ENTRY_BYTES);
+      dgc_cs_emit_imm(V_0287F0_DI_SRC_SEL_AUTO_INDEX);
+      dgc_cs_end();
+   }
+}
+
+/* The packets of an indirect draw in radv_xclipse_emit_task_dispatch_draw, with a direct dispatch. */
+static void
+dgc_xclipse_emit_task_draw(struct dgc_cmdbuf *cs, nir_def *x, nir_def *y, nir_def *z, nir_def *drawid)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(cs->dev);
+   const uint32_t max_entries = pdev->task_info.num_entries - 1;
+   nir_builder *b = cs->b;
+
+   nir_def *ring_entry_sgpr = load_param16(b, task_ring_entry_sgpr);
+   nir_def *vtx_base_sgpr = load_param16(b, vtx_base_sgpr);
+   nir_def *ring_va = load_param64(b, xclipse_draw_ring_va);
+   nir_def *count_va = nir_iadd_imm(b, ring_va, max_entries * AC_TASK_DRAW_ENTRY_BYTES);
+   nir_def *flag_va = nir_iadd_imm(b, count_va, 4);
+   nir_def *next_va = nir_iadd_imm(b, count_va, 8);
+
+   {
+      dgc_cs_begin(cs);
+      dgc_cs_emit_imm(PKT3(PKT3_COPY_DATA, 4, 0));
+      dgc_cs_emit_imm(COPY_DATA_SRC_SEL(COPY_DATA_IMM) | COPY_DATA_DST_SEL(COPY_DATA_DST_MEM) | COPY_DATA_COUNT_SEL |
+                      COPY_DATA_WR_CONFIRM);
+      dgc_cs_emit_imm(0);
+      dgc_cs_emit_imm(0);
+      dgc_cs_emit(nir_unpack_64_2x32_split_x(b, count_va));
+      dgc_cs_emit(nir_unpack_64_2x32_split_y(b, count_va));
+
+      dgc_cs_emit_imm(PKT3(PKT3_LOAD_SH_REG_INDEX, 3, 0));
+      dgc_cs_emit(nir_unpack_64_2x32_split_x(b, next_va));
+      dgc_cs_emit(nir_unpack_64_2x32_split_y(b, next_va));
+      dgc_cs_emit(ring_entry_sgpr);
+      dgc_cs_emit_imm(1);
+
+      dgc_cs_emit_imm(PKT3(PKT3_SET_BASE, 2, 0));
+      dgc_cs_emit_imm(1);
+      dgc_cs_emit(nir_unpack_64_2x32_split_x(b, ring_va));
+      dgc_cs_emit(nir_unpack_64_2x32_split_y(b, ring_va));
+      dgc_cs_end();
+   }
+
+   dgc_emit_userdata_task(cs, x, y, z, drawid);
+
+   nir_push_if(b, nir_test_mask(b, vtx_base_sgpr, DGC_USES_DRAWID));
+   {
+      dgc_cs_begin(cs);
+      dgc_cs_emit_imm(PKT3(PKT3_SET_SH_REG, 1, 0));
+      dgc_cs_emit(nir_iadd_imm(b, nir_iand_imm(b, vtx_base_sgpr, 0x3FFF), 2));
+      dgc_cs_emit(drawid);
+      dgc_cs_end();
+   }
+   nir_pop_if(b, NULL);
+
+   dgc_xclipse_emit_task_dispatch(cs, x, y, z, drawid);
+
+   nir_def *num_workgroups = nir_imul(b, x, nir_imul(b, y, z));
+   nir_def *num_passes = nir_umin(b, nir_udiv_imm(b, nir_iadd_imm(b, num_workgroups, max_entries - 1), max_entries),
+                                  load_param8(b, xclipse_task_passes));
+   nir_variable *pass_var = nir_variable_create(b->shader, nir_var_shader_temp, glsl_uint_type(), "pass");
+   nir_store_var(b, pass_var, nir_imm_int(b, 0), 0x1);
+
+   nir_push_loop(b);
+   {
+      nir_def *pass = nir_load_var(b, pass_var);
+      nir_break_if(b, nir_uge(b, pass, num_passes));
+
+      {
+         dgc_cs_begin(cs);
+         dgc_cs_emit_imm(PKT3(PKT3_COND_EXEC, 3, 0));
+         dgc_cs_emit(nir_unpack_64_2x32_split_x(b, flag_va));
+         dgc_cs_emit(nir_unpack_64_2x32_split_y(b, flag_va));
+         dgc_cs_emit_imm(0);
+         dgc_cs_emit_imm(DGC_XCLIPSE_TASK_PASS_DW - 5);
+
+         dgc_cs_emit_imm(PKT3(PKT3_EVENT_WRITE, 0, 0));
+         dgc_cs_emit_imm(EVENT_TYPE(V_028A90_VS_PARTIAL_FLUSH) | EVENT_INDEX(4));
+
+         dgc_cs_emit_imm(PKT3(PKT3_SET_SH_REG, 1, 0));
+         dgc_cs_emit(ring_entry_sgpr);
+         dgc_cs_emit(nir_ior_imm(b, pass, AC_TASK_RING_ENTRY_PASS));
+         dgc_cs_end();
+      }
+
+      dgc_xclipse_emit_task_dispatch(cs, x, y, z, drawid);
+      nir_store_var(b, pass_var, nir_iadd_imm(b, pass, 1), 0x1);
+   }
+   nir_pop_loop(b, NULL);
+}
+
+/* The draws of one sequence. Neither the CP nor the firmware can read the parameters of a mesh draw, so
+ * each one is written out here.
+ */
+static void
+dgc_xclipse_emit_draw_mesh_tasks(struct dgc_cmdbuf *cs, nir_def *stream_addr, nir_def *sequence_id)
+{
+   const struct radv_indirect_command_layout *layout = cs->layout;
+   const bool with_count = layout->vk.draw_count;
+   nir_builder *b = cs->b;
+
+   nir_def *va = nir_iadd_imm(b, stream_addr, layout->vk.draw_src_offset_B);
+   nir_def *stride = nir_imm_int(b, 0);
+   nir_def *draw_count = nir_imm_int(b, 1);
+   nir_variable *draw_var = NULL;
+
+   if (with_count) {
+      nir_def *draw_data = nir_load_global(b, 4, 32, va, .access = ACCESS_NON_WRITEABLE);
+      va = nir_pack_64_2x32(b, nir_channels(b, draw_data, 0x3));
+      stride = nir_channel(b, draw_data, 2);
+      draw_count = nir_umin(b, load_param32(b, max_draw_count), nir_channel(b, draw_data, 3));
+      draw_var = nir_variable_create(b->shader, nir_var_shader_temp, glsl_uint_type(), "draw");
+      nir_store_var(b, draw_var, nir_imm_int(b, 0), 0x1);
+   }
+
+   dgc_emit_before_draw(cs, sequence_id, with_count ? ApiCmdDrawMeshTasksIndirectCountEXT : ApiCmdDrawMeshTasksEXT,
+                        with_count ? EventCmdDrawMeshTasksIndirectCountEXT : EventCmdDrawMeshTasksEXT);
+
+   nir_def *has_task = nir_ieq_imm(b, load_param8(b, has_task_shader), 1);
+   nir_def *draw = NULL;
+
+   if (with_count) {
+      nir_push_loop(b);
+      draw = nir_load_var(b, draw_var);
+      nir_break_if(b, nir_uge(b, draw, draw_count));
+      va = nir_iadd(b, va, nir_u2u64(b, nir_imul(b, draw, stride)));
+   }
+
+   nir_def *grid = nir_load_global(b, 3, 32, va, .access = ACCESS_NON_WRITEABLE);
+   nir_def *x = nir_channel(b, grid, 0);
+   nir_def *y = nir_channel(b, grid, 1);
+   nir_def *z = nir_channel(b, grid, 2);
+
+   nir_push_if(b, nir_ine_imm(b, nir_imul(b, x, nir_imul(b, y, z)), 0));
+   {
+      nir_push_if(b, has_task);
+      {
+         dgc_xclipse_emit_task_draw(cs, x, y, z, with_count ? draw : nir_imm_int(b, 0));
+      }
+      nir_push_else(b, NULL);
+      {
+         dgc_xclipse_emit_mesh_draw(cs, x, y, z, with_count ? draw : sequence_id);
+      }
+      nir_pop_if(b, NULL);
+   }
+   nir_pop_if(b, NULL);
+
+   if (with_count) {
+      nir_store_var(b, draw_var, nir_iadd_imm(b, draw, 1), 0x1);
+      nir_pop_loop(b, NULL);
+   }
+
+   dgc_emit_after_draw(cs, with_count ? ApiCmdDrawMeshTasksIndirectCountEXT : ApiCmdDrawMeshTasksEXT);
 }
 
 static nir_def *
@@ -2493,7 +2836,7 @@ dgc_emit_draw_mesh_tasks_ace(struct dgc_cmdbuf *ace_cs, nir_def *stream_addr)
 
    nir_push_if(b, nir_iand(b, nir_ine_imm(b, x, 0), nir_iand(b, nir_ine_imm(b, y, 0), nir_ine_imm(b, z, 0))));
    {
-      dgc_emit_userdata_task(ace_cs, x, y, z);
+      dgc_emit_userdata_task(ace_cs, x, y, z, nir_imm_int(b, 0));
       dgc_emit_dispatch_taskmesh_direct_ace(ace_cs, x, y, z);
 
       dgc_emit_sqtt_thread_trace_marker(ace_cs);
@@ -2720,6 +3063,13 @@ dgc_pad_cmdbuf(struct dgc_cmdbuf *cs, nir_def *cmd_buf_end)
 {
    nir_builder *b = cs->b;
 
+   /* These sequences can be longer than a NOP packet. */
+   if (radv_dgc_is_xclipse_mesh(cs->layout) && cs->layout->vk.draw_count) {
+      nir_def *offset = nir_load_var(b, cs->offset);
+      dgc_emit_padding(cs, offset, nir_isub(b, cmd_buf_end, offset));
+      return;
+   }
+
    nir_push_if(b, nir_ine(b, nir_load_var(b, cs->offset), cmd_buf_end));
    {
       nir_def *cnt = nir_isub(b, cmd_buf_end, nir_load_var(b, cs->offset));
@@ -2812,7 +3162,8 @@ dgc_emit_one_sequence_main(struct dgc_cmdbuf *cs, nir_def *sequence_id, nir_def 
       const VkShaderStageFlags stages =
          (layout->vk.dgc_info & (BITFIELD_BIT(MESA_VK_DGC_RT) | BITFIELD_BIT(MESA_VK_DGC_DISPATCH)))
             ? VK_SHADER_STAGE_COMPUTE_BIT
-            : (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_MESH_BIT_EXT);
+            : (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_MESH_BIT_EXT |
+               (radv_dgc_is_xclipse_mesh(layout) ? VK_SHADER_STAGE_TASK_BIT_EXT : 0));
 
       dgc_emit_push_constant(cs, stream_addr, sequence_id, stages);
    }
@@ -2856,7 +3207,9 @@ dgc_emit_one_sequence_main(struct dgc_cmdbuf *cs, nir_def *sequence_id, nir_def 
          }
       } else {
          /* Non-indexed draws */
-         if (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_DRAW_MESH)) {
+         if (radv_dgc_is_xclipse_mesh(layout)) {
+            dgc_xclipse_emit_draw_mesh_tasks(cs, stream_addr, sequence_id);
+         } else if (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_DRAW_MESH)) {
             if (layout->vk.draw_count) {
                dgc_emit_draw_mesh_tasks_with_count_gfx(cs, stream_addr, sequence_id);
             } else {
@@ -3001,21 +3354,23 @@ build_dgc_prepare_shader(struct radv_device *dev, struct radv_indirect_command_l
    build_dgc_buffer_tail_main(&cmd_buf, sequence_count);
    build_dgc_buffer_preamble_main(&cmd_buf, sequence_count);
 
-   /* Prepare the ACE command stream */
-   nir_push_if(&b, nir_ieq_imm(&b, load_param8(&b, has_task_shader), 1));
-   {
-      build_dgc_buffer_trailer_ace(&cmd_buf);
-
-      nir_push_if(&b, nir_ult(&b, sequence_id, sequence_count));
+   if (!radv_dgc_is_xclipse_mesh(layout)) {
+      /* Prepare the ACE command stream */
+      nir_push_if(&b, nir_ieq_imm(&b, load_param8(&b, has_task_shader), 1));
       {
-         dgc_emit_one_sequence_ace(&cmd_buf, sequence_id, sequence_count, layout);
+         build_dgc_buffer_trailer_ace(&cmd_buf);
+
+         nir_push_if(&b, nir_ult(&b, sequence_id, sequence_count));
+         {
+            dgc_emit_one_sequence_ace(&cmd_buf, sequence_id, sequence_count, layout);
+         }
+         nir_pop_if(&b, NULL);
+
+         build_dgc_buffer_tail_ace(&cmd_buf, sequence_count);
+         build_dgc_buffer_preamble_ace(&cmd_buf, sequence_count);
       }
       nir_pop_if(&b, NULL);
-
-      build_dgc_buffer_tail_ace(&cmd_buf, sequence_count);
-      build_dgc_buffer_preamble_ace(&cmd_buf, sequence_count);
    }
-   nir_pop_if(&b, NULL);
 
    nir_lower_continue_constructs(b.shader);
 
@@ -3076,7 +3431,8 @@ radv_GetGeneratedCommandsMemoryRequirementsEXT(VkDevice _device,
    VK_FROM_HANDLE(radv_indirect_execution_set, ies, pInfo->indirectExecutionSet);
    struct dgc_cmdbuf_layout cmdbuf_layout;
 
-   get_dgc_cmdbuf_layout(device, layout, ies, pInfo->pNext, pInfo->maxSequenceCount, true, &cmdbuf_layout);
+   get_dgc_cmdbuf_layout(device, layout, ies, pInfo->pNext, pInfo->maxSequenceCount, pInfo->maxDrawCount, UINT64_MAX,
+                         true, &cmdbuf_layout);
 
    pMemoryRequirements->memoryRequirements.memoryTypeBits = pdev->memory_types_32bit;
    pMemoryRequirements->memoryRequirements.alignment = radv_dgc_get_buffer_alignment(device);
@@ -3113,6 +3469,9 @@ radv_CmdPreprocessGeneratedCommandsEXT(VkCommandBuffer commandBuffer,
    const bool execution_is_predicating = state_cmd_buffer->state.cond_render.enabled;
 
    assert(layout->vk.usage & VK_INDIRECT_COMMANDS_LAYOUT_USAGE_EXPLICIT_PREPROCESS_BIT_EXT);
+
+   if (radv_dgc_prepare_at_execute(layout))
+      return;
 
    radv_suspend_conditional_rendering(cmd_buffer);
 
@@ -3242,6 +3601,19 @@ radv_prepare_dgc_graphics(struct radv_cmd_buffer *cmd_buffer, const VkGeneratedC
          params->wave32 = task_shader->info.wave_size == 32;
          params->task_xyz_sgpr = radv_get_user_sgpr(task_shader, AC_UD_CS_GRID_SIZE);
          params->task_draw_id_sgpr = radv_get_user_sgpr(task_shader, AC_UD_CS_TASK_DRAW_ID);
+
+         if (radv_dgc_is_xclipse_mesh(layout)) {
+            struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+            struct radeon_winsys_bo *task_bo = radv_xclipse_task_bo(device);
+
+            if (!task_bo) {
+               vk_command_buffer_set_error(&cmd_buffer->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+               return;
+            }
+
+            params->xclipse_draw_ring_va =
+               radv_buffer_get_va(task_bo) + radv_device_physical(device)->task_info.draw_ring_offset;
+         }
       }
    } else {
       const bool uses_baseinstance = first_shader->info.vs.needs_base_instance;
@@ -3252,7 +3624,8 @@ radv_prepare_dgc_graphics(struct radv_cmd_buffer *cmd_buffer, const VkGeneratedC
 
    params->vtx_base_sgpr = vtx_base_sgpr;
    params->max_index_count = state_cmd_buffer->state.index_buffer.max_index_count;
-   params->max_draw_count = pGeneratedCommandsInfo->maxDrawCount;
+   if (!radv_dgc_is_xclipse_mesh(layout))
+      params->max_draw_count = pGeneratedCommandsInfo->maxDrawCount;
    params->dynamic_vs_input =
       (layout->vk.dgc_info & BITFIELD_BIT(MESA_VK_DGC_VB)) && first_shader->info.vs.dynamic_inputs;
    params->use_per_attribute_vb_descs =
@@ -3299,7 +3672,8 @@ radv_prepare_dgc(struct radv_cmd_buffer *cmd_buffer, const VkGeneratedCommandsIn
    const uint32_t sequences_count = pGeneratedCommandsInfo->maxSequenceCount;
 
    struct dgc_cmdbuf_layout cmdbuf_layout;
-   get_dgc_cmdbuf_layout(device, layout, ies, pGeneratedCommandsInfo->pNext, sequences_count, use_preamble,
+   get_dgc_cmdbuf_layout(device, layout, ies, pGeneratedCommandsInfo->pNext, sequences_count,
+                         pGeneratedCommandsInfo->maxDrawCount, pGeneratedCommandsInfo->preprocessSize, use_preamble,
                          &cmdbuf_layout);
 
    if (radv_graphics_queue_enabled(pdev)) {
@@ -3328,12 +3702,14 @@ radv_prepare_dgc(struct radv_cmd_buffer *cmd_buffer, const VkGeneratedCommandsIn
       .upload_addr = (uint32_t)pGeneratedCommandsInfo->preprocessAddress,
       .upload_stride = cmdbuf_layout.upload_stride,
       .sequence_count = sequences_count,
-      .use_preamble = use_preamble,
+      .use_preamble = cmdbuf_layout.use_preamble,
       .use_ib_chaining = cmdbuf_layout.use_ib_chaining,
       .stream_addr = pGeneratedCommandsInfo->indirectAddress,
       .sequence_count_addr = pGeneratedCommandsInfo->sequenceCountAddress,
       .ies_addr = ies ? ies->va : 0,
       .queue_family = state_cmd_buffer->qf,
+      .max_draw_count = cmdbuf_layout.xclipse_draw_count,
+      .xclipse_task_passes = cmdbuf_layout.xclipse_task_passes,
    };
 
    if (cond_render_enabled) {
@@ -3453,6 +3829,10 @@ radv_DestroyIndirectCommandsLayoutEXT(VkDevice _device, VkIndirectCommandsLayout
    radv_destroy_indirect_commands_layout(device, pAllocator, layout);
 }
 
+/* Space for radv_emit_compute_shader in an execution set entry: 21 DWORDs on Xclipse, which also sets
+ * COMPUTE_PGM_HI. */
+#define IES_MAX_CS_DW 32
+
 static void
 radv_update_ies_shader(struct radv_device *device, struct radv_indirect_execution_set *set, uint32_t index,
                        struct radv_shader *shader)
@@ -3474,7 +3854,7 @@ radv_update_ies_shader(struct radv_device *device, struct radv_indirect_executio
    if (!cs.b)
       return;
 
-   cs.b->reserved_dw = cs.b->max_dw = 32;
+   cs.b->reserved_dw = cs.b->max_dw = IES_MAX_CS_DW;
 
    cs.b->buf = malloc(cs.b->max_dw * 4);
    if (!cs.b->buf) {
@@ -3485,6 +3865,7 @@ radv_update_ies_shader(struct radv_device *device, struct radv_indirect_executio
    radv_emit_compute_shader(pdev, &cs, shader, false);
    if (pdev->info.gfx_level >= GFX12)
       radv_gfx12_emit_buffered_regs(device, &cs);
+   assert(cs.b->cdw <= IES_MAX_CS_DW);
 
    memcpy(ptr, &md, sizeof(md));
    ptr += sizeof(md);
@@ -3534,7 +3915,6 @@ radv_CreateIndirectExecutionSetEXT(VkDevice _device, const VkIndirectExecutionSe
                                    VkIndirectExecutionSetEXT *pIndirectExecutionSet)
 {
    VK_FROM_HANDLE(radv_device, device, _device);
-   const struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_indirect_execution_set *set;
    uint32_t num_entries;
    uint32_t stride;
@@ -3569,7 +3949,7 @@ radv_CreateIndirectExecutionSetEXT(VkDevice _device, const VkIndirectExecutionSe
 
    stride = sizeof(struct radv_compute_pipeline_metadata);
    stride += 4 /* num CS DW */;
-   stride += (pdev->info.gfx_level >= GFX10 ? 19 : 16) * 4;
+   stride += IES_MAX_CS_DW * 4;
 
    result = radv_bo_create(device, &set->base, num_entries * stride, 8, RADEON_DOMAIN_VRAM,
                            RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_READ_ONLY, RADV_BO_PRIORITY_DESCRIPTOR, 0,

@@ -113,6 +113,8 @@ void ac_nir_set_options(const struct ac_compiler_info *info, bool use_llvm,
    options->lower_int64_options = nir_lower_imul64 | nir_lower_imul_high64 | nir_lower_imul_2x32_64 | nir_lower_divmod64 |
                                   nir_lower_minmax64 | nir_lower_iabs64 | nir_lower_iadd_sat64 | nir_lower_conv64 |
                                   nir_lower_bitfield_extract64;
+   if (!use_llvm)
+      options->lower_int64_options |= nir_lower_divmod64_fp32;
    options->divergence_analysis_options = nir_divergence_view_index_uniform;
    options->support_indirect_inputs = BITFIELD_BIT(MESA_SHADER_TESS_CTRL) |
                                       BITFIELD_BIT(MESA_SHADER_TESS_EVAL);

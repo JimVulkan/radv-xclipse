@@ -101,6 +101,10 @@ struct radv_meta_state {
       uint64_t hist_va;
       struct radeon_winsys_bo *eac_lut_bo;
       uint64_t eac_lut_va;
+      /* BC7 transcode block cache (bc_decoder.glsl BC_BLOCK_CACHE); cache_va 0 = off or failed. */
+      struct radeon_winsys_bo *cache_bo;
+      uint64_t cache_va;
+      bool cache_tried;
    } xclipse_bc;
 
    struct vk_meta_device device;
@@ -153,6 +157,14 @@ struct radv_device {
    struct radeon_winsys *ws;
 
    struct radv_layer_dispatch_tables layer_dispatch;
+
+   /* Xclipse NPU frame generation (radv_xclipse_fg.c), NULL unless hooked into the loader */
+   struct radv_xclipse_fg *xclipse_fg;
+   uint32_t xclipse_fg_tries;
+   uint32_t xclipse_fg_users; /* frame generators the app created itself */
+
+   /* swap of idle memory to a file (radv_xclipse_swap.c), NULL unless the environment asks for it */
+   struct radv_xclipse_swap *xclipse_swap;
 
    struct radeon_winsys_ctx *hw_ctx[RADV_NUM_HW_CTX];
    struct radeon_winsys_ctx *hw_vcn_enc_ctx;

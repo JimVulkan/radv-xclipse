@@ -54,8 +54,8 @@ hash_borrow_instr(const void *data)
    uint32_t hash = 0;
 
    for (unsigned i = 0; i < 2; i++) {
-      hash = HASH(hash, alu->src[0].swizzle[0]);
-      hash = HASH(hash, alu->src[0].src.ssa);
+      hash = HASH(hash, alu->src[i].swizzle[0]);
+      hash = HASH(hash, alu->src[i].src.ssa);
    }
 
    return hash;

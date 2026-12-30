@@ -11,6 +11,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #include "bvh_defines.h"
 #define VK_USED_BUILD_FLAGS RADV_UPDATE_BUILD_FLAGS
 #include "bvh_helpers.h"
+#include "bvh_hp64.h"
 #include "update.h"
 
 layout(push_constant) uniform CONSTS {
@@ -21,6 +22,76 @@ uint32_t fetch_parent_node(VOID_REF bvh, uint32_t node)
 {
     uint64_t addr = bvh - node / 8 * 4 - 4;
     return DEREF(REF(uint32_t)(addr));
+}
+
+/* The exponents of a HP64 node depend on all of its children, so the last child encodes the node, using the bounds
+ * that were stored in the scratch buffer.
+ */
+void update_hp64_parents(VOID_REF src_bvh, VOID_REF dst_bvh, uint32_t node_id, vk_aabb bounds)
+{
+    DEREF(INDEX(vk_aabb, args.bounds, id_to_offset(node_id) / 64)) = bounds;
+
+    uint32_t parent_id = fetch_parent_node(src_bvh, node_id);
+    while (parent_id != RADV_BVH_INVALID_NODE) {
+        uint32_t offset = id_to_offset(parent_id);
+
+        /* The header of a node doesn't change, so this works for in-place updates too. */
+        const uint32_t half_count = RADV_TEST_BUILD_FLAG_HP64_WIDE ? 2 : 1;
+        uint32_t dwords0[2];
+        uint32_t dwords1[2];
+        uint32_t child_counts[2] = {0, 0};
+        for (uint32_t h = 0; h < half_count; ++h) {
+            REF(radv_bvh_hp64_node) src_node = REF(radv_bvh_hp64_node)OFFSET(src_bvh, offset + h * 64);
+            dwords0[h] = DEREF(src_node).dwords[0];
+            dwords1[h] = DEREF(src_node).dwords[1];
+
+            for (uint32_t i = 0; i < 4; ++i) {
+                if (radv_hp64_child_type(dwords0[h], dwords1[h], i) != RADV_HP64_INVALID_TYPE)
+                    child_counts[h]++;
+            }
+        }
+
+        /* Make accesses to the bounds available and visible */
+        memoryBarrier(gl_ScopeDevice,
+                      gl_StorageSemanticsBuffer,
+                      gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+
+        uint32_t ready_child_count = atomicAdd(
+            DEREF(INDEX(uint32_t, args.internal_ready_count, offset / 64)), 1, gl_ScopeDevice,
+            gl_StorageSemanticsBuffer,
+            gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable | gl_SemanticsMakeVisible);
+
+        if (ready_child_count != child_counts[0] + child_counts[1] - 1)
+            break;
+
+        bounds = vk_aabb(vec3(INFINITY), vec3(-INFINITY));
+        for (uint32_t h = 0; h < half_count; ++h) {
+            uint32_t children_offset = (dwords0[h] & 0x1fffffff) * 64;
+            uint32_t child_offset = children_offset;
+            uint32_t types[4];
+            vk_aabb child_bounds[4];
+            for (uint32_t i = 0; i < 4; ++i) {
+                types[i] = radv_hp64_child_type(dwords0[h], dwords1[h], i);
+                if (i >= child_counts[h])
+                    continue;
+                child_bounds[i] = DEREF(INDEX(vk_aabb, args.bounds, child_offset / 64));
+                bounds.min = min(bounds.min, child_bounds[i].min);
+                bounds.max = max(bounds.max, child_bounds[i].max);
+                child_offset += radv_hp64_node_size(types[i]);
+            }
+
+            radv_encode_hp64(REF(radv_bvh_hp64_node)OFFSET(dst_bvh, offset + h * 64), children_offset, types,
+                             (dwords1[h] >> 9) & 0x7fff, child_bounds, child_counts[h]);
+        }
+
+        DEREF(INDEX(vk_aabb, args.bounds, offset / 64)) = bounds;
+
+        if (id_to_offset(parent_id) == 0)
+            DEREF(args.dst).aabb = bounds;
+
+        node_id = parent_id;
+        parent_id = fetch_parent_node(src_bvh, node_id);
+    }
 }
 
 void main() {
@@ -41,6 +112,11 @@ void main() {
     uint32_t first_leaf_offset = id_to_offset(RADV_BVH_ROOT_NODE) + SIZEOF(radv_bvh_box32_node);
 
     uint32_t dst_offset = leaf_node_id * leaf_node_size + first_leaf_offset;
+    if (RADV_TEST_BUILD_FLAG_HP64) {
+        dst_offset = DEREF(REF(uint32_t)(OFFSET(args.src, DEREF(args.src).leaf_node_offsets_offset + leaf_node_id * 4)));
+        if (dst_offset == RADV_BVH_INVALID_NODE)
+            return;
+    }
     VOID_REF dst_ptr = OFFSET(dst_bvh, dst_offset);
     uint32_t src_offset = gl_GlobalInvocationID.x * args.geom_data.stride;
 
@@ -56,6 +132,11 @@ void main() {
     }
 
     uint32_t node_id = pack_node_id(dst_offset, node_type);
+    if (RADV_TEST_BUILD_FLAG_HP64) {
+        update_hp64_parents(src_bvh, dst_bvh, node_id, bounds);
+        return;
+    }
+
     uint32_t parent_id = fetch_parent_node(src_bvh, node_id);
     uint32_t internal_nodes_offset = first_leaf_offset + args.leaf_node_count * leaf_node_size;
     while (parent_id != RADV_BVH_INVALID_NODE) {

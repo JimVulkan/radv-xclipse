@@ -628,6 +628,7 @@ add_branch_code(exec_ctx& ctx, Block* block)
                                      block->linear_succs[1], block->linear_succs[0]);
       r->branch().rarely_taken = branch->branch().rarely_taken;
       r->branch().never_taken = branch->branch().never_taken;
+      r->branch().mostly_taken = branch->branch().mostly_taken;
    } else if (block->kind & block_kind_invert) {
       // exec = s_andn2_b64 (original_exec, exec)
       assert(block->instructions.back()->opcode == aco_opcode::p_branch);
@@ -642,6 +643,7 @@ add_branch_code(exec_ctx& ctx, Block* block)
                                      block->linear_succs[1], block->linear_succs[0]);
       r->branch().rarely_taken = branch->branch().rarely_taken;
       r->branch().never_taken = branch->branch().never_taken;
+      r->branch().mostly_taken = branch->branch().mostly_taken;
    } else if (block->kind & block_kind_break) {
       // loop_mask = s_andn2_b64 (loop_mask, exec)
       assert(block->instructions.back()->opcode == aco_opcode::p_branch);

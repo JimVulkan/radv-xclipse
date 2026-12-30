@@ -265,10 +265,9 @@ radv_GetBufferOpaqueCaptureDescriptorDataEXT(VkDevice device, const VkBufferCapt
    return VK_SUCCESS;
 }
 
-VkResult
-radv_bo_create(struct radv_device *device, struct vk_object_base *object, uint64_t size, unsigned alignment,
-               enum radeon_bo_domain domain, enum radeon_bo_flag flags, unsigned priority, uint64_t address,
-               bool is_internal, struct radeon_winsys_bo **out_bo)
+VkResult(radv_bo_create)(struct radv_device *device, struct vk_object_base *object, uint64_t size, unsigned alignment,
+                         enum radeon_bo_domain domain, enum radeon_bo_flag flags, unsigned priority, uint64_t address,
+                         bool is_internal, struct radeon_winsys_bo **out_bo)
 {
    struct radv_physical_device *pdev = radv_device_physical(device);
    struct radv_instance *instance = radv_physical_device_instance(pdev);
@@ -285,6 +284,7 @@ radv_bo_create(struct radv_device *device, struct vk_object_base *object, uint64
       flags |= RADEON_FLAG_VM_PAD_1PAGE;
 
    result = ws->buffer_create(ws, size, alignment, domain, flags, priority, address, out_bo);
+   radv_xclipse_memstat_owner = NULL;
    if (result != VK_SUCCESS)
       return result;
 

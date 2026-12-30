@@ -2693,6 +2693,7 @@ label_instruction(opt_ctx& ctx, aco_ptr<Instruction>& instr)
             scratch.offset += (int32_t)offset;
             continue;
          } else if (i <= 1 && info.is_constant() && ctx.program->gfx_level >= GFX10_3 &&
+                    !ctx.program->dev.scratch_needs_address &&
                     is_scratch_offset_valid(ctx, NULL, scratch.offset, (int32_t)info.val)) {
             /* GFX10.3+ can disable both SADDR and ADDR. */
             instr->operands[i] = Operand(instr->operands[i].regClass());
@@ -4332,7 +4333,7 @@ neg_mul_to_i16_cb(opt_ctx& ctx, alu_opt_info& info)
       uint32_t multiplier = 0;
       for (unsigned comp = 0; comp < 2; comp++) {
          int32_t part = (constant >> (comp * 16)) & 0xffff;
-         multiplier |= (uint32_t)-part << (comp * 16);
+         multiplier |= ((uint32_t)-part & 0xffffu) << (comp * 16);
       }
 
       info.operands[i] = {Operand::c32(multiplier)};
@@ -4857,9 +4858,10 @@ combine_instruction(opt_ctx& ctx, aco_ptr<Instruction>& instr)
          add_opt(v_mul_u32_u24, v_mad_i32_i24, 0x2, "120", and_cb<neg_mul_to_i24_cb, pop_def_cb>);
          add_opt(s_mul_i32, v_mad_i32_i24, 0x2, "120", and_cb<neg_mul_to_i24_cb, pop_def_cb>);
       }
-   } else if ((info.opcode == aco_opcode::s_add_u32 ||
-               (info.opcode == aco_opcode::s_add_i32 && !ctx.uses[info.defs[1].tempId()])) &&
-              ctx.program->gfx_level >= GFX9) {
+   } else if ((info.opcode == aco_opcode::s_add_u32 || info.opcode == aco_opcode::s_add_i32) &&
+              !ctx.uses[info.defs[1].tempId()] && ctx.program->gfx_level >= GFX9) {
+      /* The SCC of s_lshlN_add_u32 also counts the bits that the shift moves out, so it is not the
+       * carry of the addition. */
       add_opt(s_lshl_b32, s_lshl1_add_u32, 0x3, "102", remove_const_cb<1>);
       add_opt(s_lshl_b32, s_lshl2_add_u32, 0x3, "102", remove_const_cb<2>);
       add_opt(s_lshl_b32, s_lshl3_add_u32, 0x3, "102", remove_const_cb<3>);
@@ -4943,7 +4945,8 @@ is_constant(Instruction* instr)
    if (instr->opcode != aco_opcode::p_parallelcopy || instr->operands.size() != 1)
       return false;
 
-   return instr->operands[0].isConstant() && instr->definitions[0].isTemp();
+   return instr->operands[0].isConstant() && instr->definitions[0].isTemp() &&
+          !instr->definitions[0].isNoCSE();
 }
 
 void

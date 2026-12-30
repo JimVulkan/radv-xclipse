@@ -15,6 +15,7 @@
 #include "radv_entrypoints.h"
 #include "radv_image.h"
 #include "radv_physical_device.h"
+#include "radv_xclipse_fg.h"
 
 #if DETECT_OS_ANDROID
 #include <vulkan/vk_android_native_buffer.h>
@@ -283,8 +284,24 @@ radv_QueueSignalReleaseImageANDROID(VkQueue queue_h, uint32_t waitSemaphoreCount
    vk_xclipse_perf_present();
    u_xclipse_prof_frame();
 
-   return vk_common_QueueSignalReleaseImageANDROID(queue_h, waitSemaphoreCount, pWaitSemaphores,
-                                                   image_h, pNativeFenceFd);
+   VkResult result = vk_common_QueueSignalReleaseImageANDROID(queue_h, waitSemaphoreCount, pWaitSemaphores,
+                                                              image_h, pNativeFenceFd);
+
+   /* debug.radv_xclipse_antilag: the app does not call vkAntiLagUpdateAMD, so the end of present
+    * stands in for its input stage. Sleeping here delays the start of the next frame until the
+    * GPU queue has drained to about one frame, as anti-lag does for apps that ask for it. */
+   VK_FROM_HANDLE(vk_queue, queue, queue_h);
+   struct radv_device *device = container_of(queue->base.device, struct radv_device, vk);
+   if (radv_device_physical(device)->xclipse_antilag && !device->vk.enabled_features.antiLag &&
+       device->vk.frame_pacer && !radv_xclipse_fg_on_worker()) {
+      const VkAntiLagDataAMD data = {
+         .sType = VK_STRUCTURE_TYPE_ANTI_LAG_DATA_AMD,
+         .mode = VK_ANTI_LAG_MODE_ON_AMD,
+      };
+      radv_AntiLagUpdateAMD(radv_device_to_handle(device), &data);
+   }
+
+   return result;
 }
 
 VkResult

@@ -786,6 +786,54 @@ usub32_sat(Builder& bld, Definition dst, Temp src0, Temp src1)
 
 } // namespace
 
+/* pack_32_4x8 of rounded floats, as in packUnorm4x8(): v_cvt_pk_u8_f32 rounds, converts and inserts
+ * a byte in one instruction.
+ */
+bool
+emit_pack_unorm_4x8(isel_context* ctx, nir_alu_instr* instr, Temp dst)
+{
+   if (dst.regClass() != v1 || ctx->block->fp_mode.round32 != fp_round_ne)
+      return false;
+
+   nir_scalar src[4];
+   uint32_t constants = 0;
+   unsigned num_floats = 0;
+   for (unsigned i = 0; i < 4; i++) {
+      src[i] = nir_scalar_resolved(instr->src[0].src.ssa, instr->src[0].swizzle[i]);
+      if (nir_scalar_is_const(src[i])) {
+         constants |= (nir_scalar_as_uint(src[i]) & 0xff) << (i * 8);
+         continue;
+      }
+      if (!nir_scalar_is_alu(src[i]) || nir_scalar_alu_op(src[i]) != nir_op_f2u8)
+         return false;
+      src[i] = nir_scalar_chase_alu_src(src[i], 0);
+      if (src[i].def->bit_size != 32 || !nir_scalar_is_alu(src[i]) ||
+          nir_scalar_alu_op(src[i]) != nir_op_fround_even)
+         return false;
+      src[i] = nir_scalar_chase_alu_src(src[i], 0);
+      num_floats++;
+   }
+   if (num_floats < 2)
+      return false;
+
+   Builder bld = create_alu_builder(ctx, instr);
+   Operand packed = Operand::c32(constants);
+   if (packed.isLiteral())
+      packed = Operand(bld.copy(bld.def(s1), packed));
+   for (unsigned i = 0; i < 4; i++) {
+      if (nir_scalar_is_const(src[i]))
+         continue;
+      Temp f = emit_extract_vector(ctx, get_ssa_temp(ctx, src[i].def), src[i].comp,
+                                   src[i].def->num_components == 1
+                                      ? get_ssa_temp(ctx, src[i].def).regClass()
+                                      : RegClass(get_ssa_temp(ctx, src[i].def).type(), 1));
+      Definition def = --num_floats ? bld.def(v1) : Definition(dst);
+      Temp next = bld.vop3(aco_opcode::v_cvt_pk_u8_f32, def, f, Operand::c32(i), packed);
+      packed = Operand(next);
+   }
+   return true;
+}
+
 void
 visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
 {
@@ -830,10 +878,13 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
             unsigned packed_size = use_s_pack ? 16 : 32;
             unsigned idx = i * instr->def.bit_size / packed_size;
             unsigned offset = i * instr->def.bit_size % packed_size;
-            if (nir_src_is_undef(instr->src[i].src))
+            if (nir_src_is_undef(instr->src[i].src)) {
+               if (offset == 0)
+                  packed[idx] = Temp(0, s1);
                continue;
-            else
+            } else {
                undef_mask[idx] = false;
+            }
 
             if (nir_src_is_const(instr->src[i].src)) {
                const_vals[idx] |= nir_src_as_uint(instr->src[i].src) << offset;
@@ -3304,7 +3355,10 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
       }
       break;
    }
-   case nir_op_pack_32_4x8: bld.copy(Definition(dst), get_alu_src(ctx, instr->src[0], 4)); break;
+   case nir_op_pack_32_4x8:
+      if (!emit_pack_unorm_4x8(ctx, instr, dst))
+         bld.copy(Definition(dst), get_alu_src(ctx, instr->src[0], 4));
+      break;
    case nir_op_pack_half_2x16_rtz_split:
    case nir_op_pack_half_2x16_split: {
       if (dst.regClass() == v1) {

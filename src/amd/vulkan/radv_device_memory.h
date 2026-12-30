@@ -14,6 +14,7 @@
 #include "vk_device_memory.h"
 
 #include "radv_android.h"
+#include "radv_xclipse_swap.h"
 
 struct radv_device;
 
@@ -29,6 +30,7 @@ struct radv_device_memory {
    uint32_t heap_index;
    uint64_t alloc_size;
    void *map;
+   struct radv_xclipse_swap_mem swap;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(radv_device_memory, vk.base, VkDeviceMemory, VK_OBJECT_TYPE_DEVICE_MEMORY)

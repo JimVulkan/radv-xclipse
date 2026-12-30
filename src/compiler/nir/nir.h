@@ -2435,6 +2435,8 @@ bool nir_intrinsic_can_reorder(nir_intrinsic_instr *instr);
 bool nir_instr_can_speculate(nir_instr *instr);
 bool nir_intrinsic_writes_external_memory(const nir_intrinsic_instr *instr);
 
+bool nir_instr_can_change_active_invocations(nir_instr *instr);
+
 static inline bool
 nir_intrinsic_has_semantic(const nir_intrinsic_instr *intr,
                            nir_intrinsic_semantic_flag flag)
@@ -3822,6 +3824,13 @@ typedef enum {
     * - the if or else is empty and the other is always taken
     */
    nir_selection_control_divergent_always_taken = 0x3,
+
+   /**
+    * May be applied by the compiler stack when it knows
+    * that the condition is usually false for all invocations.
+    * The control flow is never removed.
+    */
+   nir_selection_control_rarely_true = 0x4,
 } nir_selection_control;
 
 typedef struct nir_if {
@@ -6730,6 +6739,11 @@ typedef struct nir_lower_idiv_options {
     * division lowering
     */
    bool allow_fp16;
+
+   /* 32-bit: estimate the quotient twice in fp32, instead of once with a fixed point reciprocal.
+    * Needs no umul_high. nir_op_frcp has to be within 1 ulp.
+    */
+   bool fp32_digits;
 } nir_lower_idiv_options;
 
 bool nir_lower_idiv(nir_shader *shader, const nir_lower_idiv_options *options);
@@ -7054,6 +7068,7 @@ bool nir_opt_algebraic_distribute_src_mods(nir_shader *shader);
 bool nir_opt_algebraic_integer_promotion(nir_shader *shader);
 bool nir_opt_reassociate_matrix_mul(nir_shader *shader);
 bool nir_opt_reassociate_for_fma(nir_shader *shader);
+bool nir_opt_algebraic_sorts(nir_shader *shader);
 bool nir_opt_constant_folding(nir_shader *shader);
 
 bool nir_opt_fp_math_ctrl(nir_shader *shader);

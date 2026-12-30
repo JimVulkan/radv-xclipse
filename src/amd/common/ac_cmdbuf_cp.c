@@ -592,13 +592,19 @@ ac_emit_cp_load_context_reg_index(struct ac_cmdbuf *cs, uint32_t reg,
                                   uint32_t reg_count, uint64_t va,
                                   bool predicate)
 {
+   const uint32_t dw = (reg - SI_CONTEXT_REG_OFFSET) >> 2;
+
    assert(reg_count);
+   assert(!ac_titan_run_split(SI_CONTEXT_REG_OFFSET, dw, reg_count));
 
    ac_cmdbuf_begin(cs);
    ac_cmdbuf_emit(PKT3(PKT3_LOAD_CONTEXT_REG_INDEX, 3, predicate));
    ac_cmdbuf_emit(va);
    ac_cmdbuf_emit(va >> 32);
-   ac_cmdbuf_emit((reg - SI_CONTEXT_REG_OFFSET) >> 2);
+   /* Not a SET_*_REG packet, so the TITAN map has to be applied here. Without it the clear words of
+    * CB4 (0x35f, 0x360) land on CB_COLOR0_INFO (0x360) and those of the first targets on the next
+    * targets' registers, which hides the error as long as fewer than five are bound. */
+   ac_cmdbuf_emit(ac_titan_remap_dw(SI_CONTEXT_REG_OFFSET, dw));
    ac_cmdbuf_emit(reg_count); /* in DWORDS */
    ac_cmdbuf_end();
 }

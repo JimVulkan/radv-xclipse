@@ -1938,6 +1938,9 @@ write_loop(write_ctx *ctx, nir_loop *loop)
    bool has_continue_construct = nir_loop_has_continue_construct(loop);
    blob_write_uint8(ctx->blob, has_continue_construct);
    blob_write_uint8(ctx->blob, loop->do_while);
+   /* Without these, a shader that is deserialized and optimized again unrolls the same loop again. */
+   blob_write_uint8(ctx->blob, loop->partially_unrolled);
+   blob_write_uint8(ctx->blob, loop->factor_unrolled);
 
    write_cf_list(ctx, &loop->body);
    if (has_continue_construct) {
@@ -1955,6 +1958,8 @@ read_loop(read_ctx *ctx, struct exec_list *cf_list)
    loop->control = blob_read_uint8(ctx->blob);
    bool has_continue_construct = blob_read_uint8(ctx->blob);
    loop->do_while = blob_read_uint8(ctx->blob);
+   loop->partially_unrolled = blob_read_uint8(ctx->blob);
+   loop->factor_unrolled = blob_read_uint8(ctx->blob);
 
    read_cf_list(ctx, &loop->body);
    if (has_continue_construct) {

@@ -182,7 +182,7 @@ add_config(struct aco_elf_writer* elf, const ac_shader_config* config, unsigned 
    if (wave_size == 32)
       vgpr_alloc *= 2;
 
-   unsigned scratch_alloc = compiler_info->gfx_level >= GFX11 ? 256 : 1024;
+   unsigned scratch_alloc = compiler_info->scratch_wavesize_granularity;
 
    Elf64_Shdr shdr = {0};
    shdr.sh_name = aco_elf_add_string(elf, ".AMDGPU.config");

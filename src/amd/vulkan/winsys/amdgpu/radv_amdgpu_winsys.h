@@ -70,6 +70,9 @@ struct radv_amdgpu_winsys {
    struct list_head log_bo_list;
 
    simple_mtx_t vm_ioctl_lock;
+
+   /* Exynos 2200: protects the sparse ranges of all BOs. */
+   simple_mtx_t sparse_range_lock;
    uint32_t vm_timeline_syncobj;
    uint64_t vm_timeline_seq_num;
 

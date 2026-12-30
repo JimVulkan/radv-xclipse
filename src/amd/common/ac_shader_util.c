@@ -1047,7 +1047,7 @@ ac_compute_scratch_wavesize(const struct radeon_info *info, uint32_t bytes_per_w
     * On GFX11+, this is exactly "|= AMD_MEMCHANNEL_INTERLEAVE_BYTES".
     */
    if (bytes_per_wave)
-      bytes_per_wave |= info->scratch_wavesize_granularity;
+      bytes_per_wave = align(bytes_per_wave, info->scratch_wavesize_granularity) | info->scratch_wavesize_granularity;
 
    return bytes_per_wave;
 }

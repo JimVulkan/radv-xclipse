@@ -726,6 +726,14 @@ build_end_with_regs(isel_context* ctx, std::vector<Operand>& regs)
    ctx->block->kind |= block_kind_end_with_regs;
 }
 
+bool
+is_split_param(const parameter_info& info)
+{
+   return info.is_reg && info.needs_explicit_preservation && !info.discardable &&
+          info.def.regClass().type() == RegType::vgpr && !info.def.regClass().is_subdword() &&
+          info.def.size() > 1;
+}
+
 Instruction*
 add_startpgm(struct isel_context* ctx, bool is_callee)
 {
@@ -746,6 +754,10 @@ add_startpgm(struct isel_context* ctx, bool is_callee)
       /* We do not support shader args in callees. */
       assert(def_count == 0);
       def_count += ctx->callee_info.reg_param_count;
+      for (const auto& info : ctx->callee_info.param_infos) {
+         if (is_split_param(info))
+            def_count += info.def.size() - 1;
+      }
       /* Add system parameters separately - they aren't counted by reg_param_count */
       assert(ctx->callee_info.stack_ptr.is_reg && ctx->callee_info.return_address.is_reg);
       def_count += 2;
@@ -792,7 +804,21 @@ add_startpgm(struct isel_context* ctx, bool is_callee)
       for (auto& info : ctx->callee_info.param_infos) {
          if (!info.is_reg)
             continue;
-         startpgm->definitions[def_idx++] = info.def;
+         if (is_split_param(info)) {
+            /* The parameter stays live until the end of the function. Define the components separately, because
+             * using them would create a second copy of the parameter otherwise.
+             */
+            std::array<Temp, NIR_MAX_VEC_COMPONENTS> elems;
+            for (unsigned i = 0; i < info.def.size(); i++) {
+               elems[i] = ctx->program->allocateTmp(v1);
+               Definition def(elems[i]);
+               def.setPrecolored(info.def.physReg().advance(i * 4));
+               startpgm->definitions[def_idx++] = def;
+            }
+            ctx->allocated_vec.emplace(info.def.tempId(), elems);
+         } else {
+            startpgm->definitions[def_idx++] = info.def;
+         }
       }
    }
 

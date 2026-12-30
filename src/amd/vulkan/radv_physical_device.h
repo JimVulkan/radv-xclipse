@@ -139,6 +139,34 @@ struct radv_physical_device {
    bool xclipse_taskmesh_emul;
    /* fp64 is lowered to integer code (radv_lower_soft_fp64): f64 VALU instructions hang the GPU. */
    bool xclipse_soft_fp64;
+   /* Xclipse: 128-bit LDS loads (ds_read_b128) instead of upstream's 64-bit cap. Default on the 920;
+    * RADV_XCLIPSE_LDS128=0|1 / debug.radv_xclipse_lds128 overrides. */
+   bool xclipse_lds128;
+   /* Xclipse: speculative LICM of ALU, speculatable loads and argument-addressed descriptor loads
+    * (radv_licm_speculate_filter); default on the 920;
+    * RADV_XCLIPSE_LICM=0|1 / debug.radv_xclipse_licm. */
+   bool xclipse_licm_spec;
+   /* Xclipse: runtime unroll of counted loops (radv_nir_opt_xclipse_runtime_unroll.c); default on
+    * the 920;
+    * RADV_XCLIPSE_RUNROLL=0|1 / debug.radv_xclipse_runroll. */
+   bool xclipse_runroll;
+   /* Xclipse: 8-entry LDS traversal stack for ray queries and ray tracing pipelines instead of 16;
+    * default on the 920 and 940; RADV_XCLIPSE_RTSTACK8=0|1 / debug.radv_xclipse_rtstack8. */
+   bool xclipse_rt_stack8;
+   /* Xclipse: ray queries of pixel shaders keep their stack in LDS (EXTRA_LDS_SIZE) instead of scratch;
+    * default on the 920 and 940; RADV_XCLIPSE_PSLDS=0|1 / debug.radv_xclipse_pslds. */
+   bool xclipse_ps_lds_stack;
+
+   /* Box nodes with 8 children on top of radv_use_bvh_hp64() (Xclipse 960) */
+   bool xclipse_bvh_hp64_wide;
+   /* Xclipse: compile atomic-bound compute shaders at wave32 (radv_xclipse_atomic_bound()); default
+    * on the 530; RADV_XCLIPSE_CSATOMW32=0|1 / debug.radv_xclipse_csatomw32. */
+   bool xclipse_cs_atomic_w32;
+   /* Xclipse: waves per SIMD of shaders with scattered texture reads (radv_nir_scattered_reads_waves()),
+    * 0 for no limit; RADV_XCLIPSE_SCATTER_WAVES and RADV_XCLIPSE_SCATTER_WAVES_CS. */
+   uint8_t xclipse_scatter_waves;
+   uint8_t xclipse_scatter_waves_cs;
+   bool xclipse_scatter_fixed; /* also for offsets that are the same in all pixels */
 
    /* Number of threads per wave. */
    uint8_t ps_wave_size;
@@ -168,6 +196,12 @@ struct radv_physical_device {
    /* Xclipse 960: restate the vendor's GL2/LLC cache policy every submit (RADV_XCLIPSE_LLC=1 /
     * debug.radv_xclipse_llc 1; off by default). */
    bool xclipse_llc;
+   /* Xclipse: driver-forced anti-lag pacing at every present for apps that do not call
+    * vkAntiLagUpdateAMD (RADV_XCLIPSE_ANTILAG=1 / debug.radv_xclipse_antilag 1; off by default). */
+   bool xclipse_antilag;
+   /* Xclipse: NPU frame generation, one interpolated frame between every two the app presents
+    * (RADV_XCLIPSE_FG=1 / debug.radv_xclipse_fg 1; off by default). */
+   bool xclipse_fg;
 
    /* Whether to emulate ASTC image support on HW without support. */
    bool emulate_astc;
@@ -324,6 +358,8 @@ bool radv_enable_rt(const struct radv_physical_device *pdev);
 bool radv_emulate_rt(const struct radv_physical_device *pdev);
 
 bool radv_use_bvh8(const struct radv_physical_device *pdev);
+
+bool radv_use_bvh_hp64(const struct radv_physical_device *pdev);
 
 bool radv_is_dcc_disabled(const struct radv_physical_device *pdev);
 

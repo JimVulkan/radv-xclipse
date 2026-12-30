@@ -1649,6 +1649,9 @@ visit_bvh8_intersect_ray_amd(isel_context* ctx, nir_intrinsic_instr* instr)
 
    std::vector<Temp> args = {bvh_base, tmax, cull_mask, origin, dir, node_id};
 
+   /* RT IP 3.0 (Xclipse 950), with the same operands except for two node pointers. */
+   const bool dual = instr->intrinsic == nir_intrinsic_bvh_dual_intersect_ray_amd;
+
    /* Use vector-aligned scalar operands in order to avoid unnecessary copies
     * when creating vectors.
     */
@@ -1664,8 +1667,9 @@ visit_bvh8_intersect_ray_amd(isel_context* ctx, nir_intrinsic_instr* instr)
          scalar_args.back().setVectorAligned(false);
    }
 
-   Instruction* mimg = create_instruction(aco_opcode::image_bvh8_intersect_ray, Format::MIMG,
-                                          3 + scalar_args.size(), 3);
+   Instruction* mimg = create_instruction(
+      dual ? aco_opcode::image_bvh_dual_intersect_ray : aco_opcode::image_bvh8_intersect_ray,
+      Format::MIMG, 3 + scalar_args.size(), 3);
    mimg->definitions[0] = Definition(new_origin);
    mimg->definitions[1] = Definition(new_dir);
    mimg->definitions[2] = Definition(result);
@@ -3883,17 +3887,19 @@ emit_ds_bvh_stack_push4_pop1_rtn(isel_context* ctx, nir_intrinsic_instr* instr, 
 }
 
 void
-emit_ds_bvh_stack_push8_pop1_rtn(isel_context* ctx, nir_intrinsic_instr* instr, Builder& bld)
+emit_ds_bvh_stack_push8_rtn(isel_context* ctx, nir_intrinsic_instr* instr, Builder& bld)
 {
+   const bool pop2 = instr->intrinsic == nir_intrinsic_bvh_stack_push8_pop2_rtn_amd;
    Temp dst = get_ssa_temp(ctx, &instr->def);
    Temp stack_addr = as_vgpr(ctx, get_ssa_temp(ctx, instr->src[0].ssa));
    Temp last_node = as_vgpr(ctx, get_ssa_temp(ctx, instr->src[1].ssa));
    Temp intersection_result = as_vgpr(ctx, get_ssa_temp(ctx, instr->src[2].ssa));
 
    Temp dst_stack_addr = bld.tmp(v1);
-   Temp dst_node_pointer = bld.tmp(v1);
-   Instruction* ds_instr =
-      create_instruction(aco_opcode::ds_bvh_stack_push8_pop1_rtn_b32, Format::DS, 2 + 8, 2);
+   Temp dst_node_pointer = bld.tmp(pop2 ? v2 : v1);
+   Instruction* ds_instr = create_instruction(pop2 ? aco_opcode::ds_bvh_stack_push8_pop2_rtn_b64
+                                                   : aco_opcode::ds_bvh_stack_push8_pop1_rtn_b32,
+                                              Format::DS, 2 + 8, 2);
    ds_instr->definitions[0] = Definition(dst_stack_addr);
    ds_instr->definitions[1] = Definition(dst_node_pointer);
    ds_instr->operands[0] = Operand(stack_addr);
@@ -3905,8 +3911,13 @@ emit_ds_bvh_stack_push8_pop1_rtn(isel_context* ctx, nir_intrinsic_instr* instr, 
    }
    ds_instr->ds().offset0 = nir_intrinsic_stack_size(instr);
    bld.insert(aco_ptr<Instruction>(ds_instr));
-   bld.pseudo(aco_opcode::p_create_vector, Definition(dst), Operand(dst_stack_addr),
-              Operand(dst_node_pointer));
+
+   /* Make the components available without copies. */
+   emit_split_vector(ctx, dst_node_pointer, dst_node_pointer.size());
+   Temp vec[3] = {dst_stack_addr};
+   for (unsigned i = 0; i < dst_node_pointer.size(); i++)
+      vec[1 + i] = emit_extract_vector(ctx, dst_node_pointer, i, v1);
+   create_vec_from_array(ctx, vec, dst.size(), RegType::vgpr, 4, 0, dst);
 }
 
 } // namespace
@@ -4816,10 +4827,20 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
       break;
    }
    case nir_intrinsic_bvh64_intersect_ray_amd: visit_bvh64_intersect_ray_amd(ctx, instr); break;
-   case nir_intrinsic_bvh8_intersect_ray_amd: visit_bvh8_intersect_ray_amd(ctx, instr); break;
+   case nir_intrinsic_bvh8_intersect_ray_amd:
+   case nir_intrinsic_bvh_dual_intersect_ray_amd: visit_bvh8_intersect_ray_amd(ctx, instr); break;
    case nir_intrinsic_load_resume_shader_address_amd: {
       bld.pseudo(aco_opcode::p_resume_shader_address, Definition(get_ssa_temp(ctx, &instr->def)),
                  bld.def(s1, scc), Operand::c32(nir_intrinsic_call_idx(instr)));
+      break;
+   }
+   case nir_intrinsic_optimization_barrier_vgpr_amd: {
+      Definition dst(get_ssa_temp(ctx, &instr->def));
+      /* If the source is constant, this also means to keep it in the VGPR instead of loading it
+       * again in every block that uses it.
+       */
+      dst.setNoCSE(true);
+      bld.copy(dst, get_ssa_temp(ctx, instr->src[0].ssa));
       break;
    }
    case nir_intrinsic_load_ttmp_register_amd:
@@ -5053,11 +5074,14 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
    case nir_intrinsic_bvh_stack_rtn_amd: {
       switch (instr->num_components) {
       case 4: emit_ds_bvh_stack_push4_pop1_rtn(ctx, instr, bld); break;
-      case 8: emit_ds_bvh_stack_push8_pop1_rtn(ctx, instr, bld); break;
+      case 8: emit_ds_bvh_stack_push8_rtn(ctx, instr, bld); break;
       default: UNREACHABLE("Invalid BVH stack component count!");
       }
       break;
    }
+   case nir_intrinsic_bvh_stack_push8_pop2_rtn_amd:
+      emit_ds_bvh_stack_push8_rtn(ctx, instr, bld);
+      break;
    case nir_intrinsic_set_next_call_pc_amd:
       ctx->next_divergent_pc = as_vgpr(ctx, get_ssa_temp(ctx, instr->src[0].ssa));
       ctx->next_pc = get_ssa_temp(ctx, instr->src[1].ssa);

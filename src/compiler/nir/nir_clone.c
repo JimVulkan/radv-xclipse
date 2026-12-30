@@ -415,15 +415,26 @@ clone_tex(clone_state *state, const nir_tex_instr *tex)
    ntex->is_new_style_shadow = tex->is_new_style_shadow;
    ntex->is_sparse = tex->is_sparse;
    ntex->component = tex->component;
+   ntex->is_gather_implicit_lod = tex->is_gather_implicit_lod;
+   ntex->skip_helpers = tex->skip_helpers;
    memcpy(ntex->tg4_offsets, tex->tg4_offsets, sizeof(tex->tg4_offsets));
 
    ntex->texture_index = tex->texture_index;
+   ntex->texture_array_size = tex->texture_array_size;
    ntex->sampler_index = tex->sampler_index;
+   ntex->sampler_2_index = tex->sampler_2_index;
    ntex->can_speculate = tex->can_speculate;
 
    ntex->texture_non_uniform = tex->texture_non_uniform;
    ntex->sampler_non_uniform = tex->sampler_non_uniform;
+   ntex->texture_2_non_uniform = tex->texture_2_non_uniform;
+   ntex->sampler_2_non_uniform = tex->sampler_2_non_uniform;
    ntex->embedded_sampler = tex->embedded_sampler;
+   ntex->embedded_sampler_2 = tex->embedded_sampler_2;
+
+   ntex->input_attachment_index = tex->input_attachment_index;
+   ntex->input_attachment_depth = tex->input_attachment_depth;
+   ntex->input_attachment_stencil = tex->input_attachment_stencil;
 
    ntex->backend_flags = tex->backend_flags;
 
@@ -615,6 +626,7 @@ clone_loop(clone_state *state, struct exec_list *cf_list, const nir_loop *loop)
    nir_loop *nloop = nir_loop_create(state->impl);
    nloop->control = loop->control;
    nloop->partially_unrolled = loop->partially_unrolled;
+   nloop->factor_unrolled = loop->factor_unrolled;
    nloop->do_while = loop->do_while;
 
    nir_cf_node_insert_end(cf_list, &nloop->cf_node);
@@ -798,6 +810,8 @@ clone_function(clone_state *state, const nir_function *fxn, nir_shader *ns)
    assert(ns == state->ns);
 
    nir_function *nfxn = nir_function_clone(ns, fxn);
+   /* Not in nir_function_clone(): a function copied into another shader is not exported from there. */
+   nfxn->is_exported = fxn->is_exported;
    /* Needed for call instructions */
    add_remap(state, nfxn, fxn);
    return nfxn;
@@ -859,6 +873,7 @@ nir_shader_clone(void *mem_ctx, const nir_shader *s)
    ns->num_inputs = s->num_inputs;
    ns->num_uniforms = s->num_uniforms;
    ns->num_outputs = s->num_outputs;
+   ns->global_mem_size = s->global_mem_size;
    ns->scratch_size = s->scratch_size;
 
    ns->constant_data_size = s->constant_data_size;

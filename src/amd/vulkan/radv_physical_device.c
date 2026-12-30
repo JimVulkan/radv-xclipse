@@ -44,6 +44,7 @@ typedef void *drmDevicePtr;
 #include "drm-uapi/amdgpu_drm.h"
 #include "util/os_drm.h"
 #include "winsys/amdgpu/radv_amdgpu_winsys_public.h"
+#include "radv_xclipse_swap.h"
 #endif
 #include "git_sha1.h"
 
@@ -387,6 +388,20 @@ radv_use_bvh8(const struct radv_physical_device *pdev)
    return pdev->info.gfx_level >= GFX12 && !radv_emulate_rt(pdev) && !(RADV_DEBUG(instance, BVH4));
 }
 
+/* The ray hardware of the Xclipse 950 and 960 is AMD's RT IP 3.0. It never hits the children of a box32 node, and
+ * node type 4 isn't box16 but a high precision box node (HP64): 64 bytes for 4 children, which have to be
+ * next to each other in memory. Leaf nodes are the same as before. image_bvh64_intersect_ray doesn't do
+ * anything either, image_bvh_dual_intersect_ray replaces it. (probe/gfx/rt/bvh3probe)
+ * The 960 gives the same results for all of that, but can also test a pair of these nodes with 8 children at once
+ * (image_bvh8_intersect_ray), see xclipse_bvh_hp64_wide.
+ */
+bool
+radv_use_bvh_hp64(const struct radv_physical_device *pdev)
+{
+   return (pdev->info.xclipse_model == AC_XCLIPSE_950 || pdev->info.xclipse_model == AC_XCLIPSE_960) &&
+          !radv_emulate_rt(pdev);
+}
+
 bool
 radv_is_dcc_disabled(const struct radv_physical_device *pdev)
 {
@@ -451,7 +466,7 @@ radv_xclipse_knob_prop(const prop_info *pi, void *cookie)
    __system_property_read_callback(pi, radv_xclipse_knob_prop_value, cookie);
 }
 
-/* Diagnostics-only knobs are excluded, so enabling logging does not invalidate every cached shader.
+/* Knobs that only log or manage memory are excluded, so setting them does not invalidate every cached shader.
  * Matched exactly on the name ("NAME=value" for env). */
 static bool
 radv_xclipse_knob_is_diagnostic(const char *entry)
@@ -460,6 +475,7 @@ radv_xclipse_knob_is_diagnostic(const char *entry)
       "RADV_XCLIPSE_LOG",     "debug.radv_xclipse_log",
       "RADV_XCLIPSE_PERF",    "debug.radv_xclipse_perf",
       "RADV_XCLIPSE_PERF_MS", "debug.radv_xclipse_perf_ms",
+      "RADV_XCLIPSE_MEMSTAT", "RADV_XCLIPSE_SWAP_DIR",
    };
    const size_t len = strcspn(entry, "=");
    for (unsigned i = 0; i < ARRAY_SIZE(diag); i++) {
@@ -1253,6 +1269,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device 
       .EXT_mutable_descriptor_type = true, /* Trivial promotion from VALVE. */
       .EXT_nested_command_buffer = true,
       .EXT_non_seamless_cube_map = true,
+      .EXT_pageable_device_local_memory = radv_xclipse_swap_requested(pdev),
       .EXT_pci_bus_info = true,
 #ifndef _WIN32
       .EXT_physical_device_drm = true,
@@ -1544,6 +1561,9 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
       /* VK_EXT_memory_priority */
       .memoryPriority = true,
 
+      /* VK_EXT_pageable_device_local_memory */
+      .pageableDeviceLocalMemory = radv_xclipse_swap_requested(pdev),
+
       /* VK_EXT_depth_clip_enable */
       .depthClipEnable = true,
 
@@ -1799,7 +1819,7 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
       .descriptorBufferPushDescriptors = true,
 
       /* VK_AMD_shader_early_and_late_fragment_tests */
-      .shaderEarlyAndLateFragmentTests = true,
+      .shaderEarlyAndLateFragmentTestsAMD = true,
 
       /* VK_EXT_image_sliced_view_of_3d */
       .imageSlicedViewOf3D = true,
@@ -3187,6 +3207,10 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
       pdev->xclipse_dcc && !radv_xclipse_flag_off("RADV_XCLIPSE_DCC_SMALL", "radv_xclipse_dcc_small");
    pdev->xclipse_llc = pdev->info.xclipse_model == AC_XCLIPSE_960 &&
                        radv_xclipse_flag("RADV_XCLIPSE_LLC", "radv_xclipse_llc");
+   pdev->xclipse_antilag = pdev->info.xclipse_model != AC_XCLIPSE_NONE &&
+                           radv_xclipse_flag("RADV_XCLIPSE_ANTILAG", "radv_xclipse_antilag");
+   pdev->xclipse_fg = pdev->info.xclipse_model != AC_XCLIPSE_NONE &&
+                      radv_xclipse_flag("RADV_XCLIPSE_FG", "radv_xclipse_fg");
    /* The texture unit decodes ASTC and ETC2/EAC in hardware (codes measured, see
     * ac_xclipse_astc_img_format() and ac_xclipse_etc2_img_format()), so neither is emulated. */
    pdev->xclipse_native_astc = pdev->info.gfx11_shader_core;
@@ -3275,7 +3299,127 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
 
    /* PKT3_LOAD_SH_REG_INDEX is supported on GFX8+, but it hangs with compute queues until GFX10.3. */
    pdev->load_grid_size_from_user_sgpr = pdev->info.gfx_level >= GFX10_3;
+
+   /* It stalls the compute queue of the Xclipse chips too, until the kernel cancels the submission: every
+    * indirect dispatch there whose shader reads the group count was lost (CTS compute.*.indirect_dispatch,
+    * 920 and 550), and COPY_DATA from memory to the registers has no effect on that queue. Compute shaders
+    * get the address of the group count instead. Task shaders run on the graphics queue and keep it in
+    * SGPRs. */
+   if (pdev->info.xclipse_model != AC_XCLIPSE_NONE)
+      pdev->load_grid_size_from_user_sgpr = false;
    pdev->xclipse_taskmesh_emul = pdev->info.xclipse_model != AC_XCLIPSE_NONE;
+   /* 128-bit LDS loads: on the 920 one ds_read_b128 beats two ds_read_b64 at every lane stride
+    * (probe/gfx/roofline: 4.43 -> 3.60 ms conflict-free, 8.71 -> 4.73 at stride 2, 17.3 -> 8.75 at
+    * stride 4; the vendor driver gives 3.95 / 5.08 / 9.11). The 530 gains too: 13.4 -> 10.1 ms
+    * conflict-free, 26.3 -> 13.4 at stride 2, 52.2 -> 26.4 at stride 4. The 940: 2.64 -> 2.1, 5.20 ->
+    * 2.7-2.9, 10.3 -> 5.2-5.7 (vendor 2.21 / 2.88 / 5.44). The 950: 2.17 -> 1.73, 4.27 -> 2.32, 8.48 ->
+    * 4.55 (vendor 2.13 / 2.79 / 4.95). The 550: 7.21 -> 5.42, 14.2 -> 7.26, 28.2 -> 14.25 (vendor 6.13 /
+    * 7.88 / 14.86). The 540: 6.68 -> 5.02, 13.2 -> 6.72, 26.1 -> 13.2 (vendor 5.61 / 7.28 / 13.76). On by
+    * default on these six, the models measured;
+    * RADV_XCLIPSE_LDS128=0|1 / debug.radv_xclipse_lds128 overrides on any Xclipse. */
+   const bool compute_tuned = pdev->info.xclipse_model == AC_XCLIPSE_920 ||
+                              pdev->info.xclipse_model == AC_XCLIPSE_530 ||
+                              pdev->info.xclipse_model == AC_XCLIPSE_540 ||
+                              pdev->info.xclipse_model == AC_XCLIPSE_550 ||
+                              pdev->info.xclipse_model == AC_XCLIPSE_940 || pdev->info.xclipse_model == AC_XCLIPSE_950;
+   if (compute_tuned)
+      pdev->xclipse_lds128 = !radv_xclipse_flag_off("RADV_XCLIPSE_LDS128", "radv_xclipse_lds128");
+   else
+      pdev->xclipse_lds128 = pdev->info.xclipse_model != AC_XCLIPSE_NONE &&
+                             radv_xclipse_flag("RADV_XCLIPSE_LDS128", "radv_xclipse_lds128");
+   /* Speculative LICM (descriptor loads out of loops whose body follows the exit test) and runtime
+    * unroll of counted loops: roofline tex_point8 1.335 -> 1.074 ms (vendor 1.257), l2_rd 0.217 ->
+    * 0.149 ms (vendor 0.206). On the 530: tex_point8 3.96 -> 3.24 ms, l2_rd 0.78 -> 0.44 ms. The
+    * 530 halves streaming DRAM reads when a grid-stride walk is unrolled (dram_rd 6.8 -> 12.3 ms;
+    * one wave's loads land in rows far apart), so there such loops are left alone
+    * (key.xclipse_runroll_nostream) and dram_rd stays at 6.7 ms. The 920 shows no such loss.
+    * Neither does the 940, where the unroll takes l2_rd 0.111 -> 0.088 ms, tex_bil16f 0.756 -> 0.646
+    * (vendor 0.748) and tex_point8 0.670 -> 0.643 (vendor 0.673), nor the 950: l2_rd 0.093 -> 0.077
+    * (vendor 0.140), tex_bil16f 0.80 -> 0.57 (vendor 0.73).
+    * On the 550 l2_rd takes 0.42 -> 0.265 ms (vendor 0.366), tex_bil16f 2.7 -> 1.76 (2.28) and
+    * tex_point8 2.08 -> 1.77 (2.01), but unrolled streaming loops cost it too (dram_rd 6.1 -> 6.7-7.1),
+    * so it leaves them alone like the 530: 6.0 (vendor 7.0). The 540 likewise: l2_rd 0.40 -> 0.244
+    * (vendor 0.375), tex_bil16f 2.83 -> 1.63 (2.25), tex_point8 1.95 -> 1.62 (1.78), dram_rd 6.4 -> 7.3
+    * with streaming loops unrolled and 6.4 without.
+    * On by default on the 920, 530, 540, 550, 940 and 950; RADV_XCLIPSE_LICM / RADV_XCLIPSE_RUNROLL = 0|1
+    * (debug.radv_xclipse_licm / _runroll) override on any Xclipse. */
+   if (compute_tuned) {
+      pdev->xclipse_licm_spec = !radv_xclipse_flag_off("RADV_XCLIPSE_LICM", "radv_xclipse_licm");
+      pdev->xclipse_runroll = !radv_xclipse_flag_off("RADV_XCLIPSE_RUNROLL", "radv_xclipse_runroll");
+   } else {
+      pdev->xclipse_licm_spec = pdev->info.xclipse_model != AC_XCLIPSE_NONE &&
+                                radv_xclipse_flag("RADV_XCLIPSE_LICM", "radv_xclipse_licm");
+      pdev->xclipse_runroll = pdev->info.xclipse_model != AC_XCLIPSE_NONE &&
+                              radv_xclipse_flag("RADV_XCLIPSE_RUNROLL", "radv_xclipse_runroll");
+   }
+   /* Atomic-bound compute shaders at wave32 (radv_xclipse_atomic_bound()). 530 perfax: cs_atom
+    * 34.3 -> 26.5 ms (vendor 30.2), cs_hist 11.7 -> 9.75 (vendor 10.6); compute ALU stays wave64,
+    * which runs it at twice the rate (cs_calu 1.67 at wave64, 3.54 at wave32). Default on the 530;
+    * RADV_XCLIPSE_CSATOMW32=0|1 / debug.radv_xclipse_csatomw32 overrides on any Xclipse. */
+   if (pdev->info.xclipse_model == AC_XCLIPSE_530)
+      pdev->xclipse_cs_atomic_w32 = !radv_xclipse_flag_off("RADV_XCLIPSE_CSATOMW32", "radv_xclipse_csatomw32");
+   else
+      pdev->xclipse_cs_atomic_w32 = pdev->info.xclipse_model != AC_XCLIPSE_NONE &&
+                                    radv_xclipse_flag("RADV_XCLIPSE_CSATOMW32", "radv_xclipse_csatomw32");
+   /* Scattered texture reads: the waves in flight compete for the small texture caches. perfgame ssao
+    * (16 reads with a rotation per pixel), all 16 waves per SIMD -> this limit -> vendor, by radius:
+    * 530 pixel (6)   4 px 2.60 -> 2.69 -> 2.72 ms, 12 px 3.61 -> 2.70 -> 3.03, 24 px  9.13 -> 5.28 -> 4.53
+    * 530 compute (10)     5.04 -> 5.00 -> 5.86,          8.23 -> 5.97 -> 6.30,        16.9 -> 12.4 -> 10.4
+    * 550 pixel (6)        1.42 -> 1.45 -> 1.52,          5.47 -> 1.48 -> 1.68,        10.0 -> 5.72 -> 5.44
+    * 550 compute (4)      4.97 -> 4.07 -> 3.37,          10.1 -> 4.70 -> 3.67,        17.8 -> 8.64 -> 7.60
+    * Below 10 waves the scheduler has the registers to join all the reads of a compute shader into one
+    * clause, which costs the 530 more than the lower limit brings. Other shaders want all their waves.
+    * The 550 also gains with fixed patterns, a disc of 32 reads: 12 pixels wide 5.30 -> 1.76 ms (2.59), 32
+    * pixels 8.05 -> 6.47 (6.04), compute 14.1 -> 12.5 (12.3); 24 reads along a ray 3.56 -> 2.27 (2.34). The
+    * other models are not measured with those. */
+   switch (pdev->info.xclipse_model) {
+   case AC_XCLIPSE_530:
+      pdev->xclipse_scatter_waves = 6;
+      pdev->xclipse_scatter_waves_cs = 10;
+      break;
+   case AC_XCLIPSE_550:
+      pdev->xclipse_scatter_waves = 6;
+      pdev->xclipse_scatter_waves_cs = 4;
+      pdev->xclipse_scatter_fixed = true;
+      break;
+   default:
+      break;
+   }
+   if (pdev->info.xclipse_model != AC_XCLIPSE_NONE) {
+      pdev->xclipse_scatter_waves =
+         CLAMP(debug_get_num_option("RADV_XCLIPSE_SCATTER_WAVES", pdev->xclipse_scatter_waves), 0, 15);
+      pdev->xclipse_scatter_waves_cs =
+         CLAMP(debug_get_num_option("RADV_XCLIPSE_SCATTER_WAVES_CS", pdev->xclipse_scatter_waves_cs), 0, 15);
+   }
+   /* 8-entry LDS traversal stack instead of 16 (probe/gfx/rtbench, 65536 tris x 16 instances,
+    * 1024x1024): ray query primary 21.1 -> 15.6 ms (vendor 13.9), trace rays + shadow 34.3 -> 32.6.
+    * 4 entries overflow too often, 32 halve occupancy; the vendor also sizes its LDS stack for
+    * occupancy (EnableOptimalLdsStackSizeForUnified). Xclipse 940: ray query primary 11.5 -> 8.7 ms
+    * (vendor 9.3), trace rays + shadow 18.9 -> 13.8 (vendor 36.3). Default on the 920 and 940;
+    * RADV_XCLIPSE_RTSTACK8=0|1 / debug.radv_xclipse_rtstack8 overrides on any other Xclipse, but never on
+    * the 950 and 960: rays lose hits with 8 entries and ds_bvh_stack_push8_pop2_rtn. */
+   const bool rt_8_entries = pdev->info.xclipse_model == AC_XCLIPSE_920 || pdev->info.xclipse_model == AC_XCLIPSE_940;
+   if (rt_8_entries)
+      pdev->xclipse_rt_stack8 = !radv_xclipse_flag_off("RADV_XCLIPSE_RTSTACK8", "radv_xclipse_rtstack8");
+   else
+      pdev->xclipse_rt_stack8 = pdev->info.xclipse_model != AC_XCLIPSE_NONE && !radv_use_bvh_hp64(pdev) &&
+                                radv_xclipse_flag("RADV_XCLIPSE_RTSTACK8", "radv_xclipse_rtstack8");
+   /* The vendor gives pixel shaders with a ray query 8 LDS entries per lane too: EXTRA_LDS_SIZE = 2
+    * (512-byte units) at wave32, 4 at wave64. probe/gfx/rtbench frag, 1024x1024: 18.1 -> 14.1 ms on
+    * the 920 (vendor 13.5), 12.1 -> 9.3 ms on the 940. The 950 and 960 need 16 entries, like in compute
+    * shaders; the vendor has EXTRA_LDS_SIZE = 8 at wave64 there. */
+   if (rt_8_entries || radv_use_bvh_hp64(pdev))
+      pdev->xclipse_ps_lds_stack = !radv_xclipse_flag_off("RADV_XCLIPSE_PSLDS", "radv_xclipse_pslds");
+   else
+      pdev->xclipse_ps_lds_stack =
+         pdev->info.xclipse_model != AC_XCLIPSE_NONE && radv_xclipse_flag("RADV_XCLIPSE_PSLDS", "radv_xclipse_pslds");
+
+   /* Box nodes with 8 children on the 960, like the vendor. rtbench, 65536 tris x 16 instances, 1024x1024: ray query
+    * primary 4.24 -> 3.73 ms (vendor 3.67), 5 rays 14.5 -> 13.0 (13.3), trace rays + shadow 8.15 -> 6.36 (22.7).
+    * RADV_XCLIPSE_BVH8=0 / debug.radv_xclipse_bvh8 goes back to the nodes with 4 children of the 950. Other models never
+    * get them. */
+   pdev->xclipse_bvh_hp64_wide = pdev->info.xclipse_model == AC_XCLIPSE_960 && radv_use_bvh_hp64(pdev) &&
+                                 !radv_xclipse_flag_off("RADV_XCLIPSE_BVH8", "radv_xclipse_bvh8");
 
    /* The first f64 VALU instruction hangs the GPU on the Xclipse 920 and on the 940 (f64ops op 0,
     * v_cvt_f64_f32, one lane); the vendor hides shaderFloat64 on both. Lower fp64 to integer code on

@@ -148,7 +148,16 @@ serialize_binary(struct blob *blob, const struct radv_shader_binary *binary, con
 void
 radv_shader_serialize(struct radv_shader *shader, struct blob *blob)
 {
-   blob_write_bytes(blob, shader->binary, shader->binary->total_size);
+   if (shader->code_only_in_arena) {
+      const struct radv_shader_binary_legacy *bin = (const struct radv_shader_binary_legacy *)shader->binary;
+
+      blob_write_bytes(blob, bin, sizeof(*bin) + bin->stats_size);
+      /* A prologue, if there is one, comes before the compiled code. */
+      const char *code = shader->alloc->arena->ptr + shader->alloc->offset;
+      blob_write_bytes(blob, code + shader->code_size - bin->code_size, bin->code_size);
+   } else {
+      blob_write_bytes(blob, shader->binary, shader->binary->total_size);
+   }
    if (shader->dbg.spirv_size || shader->dbg.nir_string || shader->dbg.args_string)
       serialize_shader_debug_info(blob, &shader->dbg);
 }

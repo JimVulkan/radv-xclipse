@@ -645,7 +645,7 @@ declare_shader_args(const struct radv_compiler_info *compiler_info, struct radv_
          RADV_ADD_UD_ARG(state, 1, AC_ARG_VALUE, cs_state, AC_UD_CS_STATE);
       } else {
          if (info->cs.uses_grid_size) {
-            if (compiler_info->key.load_grid_size_from_user_sgpr)
+            if (compiler_info->key.load_grid_size_from_user_sgpr || stage == MESA_SHADER_TASK)
                RADV_ADD_UD_ARG(state, 3, AC_ARG_VALUE, ac.num_work_groups, AC_UD_CS_GRID_SIZE);
             else
                RADV_ADD_UD_ARG(state, 2, AC_ARG_CONST_ADDR, ac.num_work_groups, AC_UD_CS_GRID_SIZE);

@@ -61,6 +61,7 @@ radv_sparse_buffer_bind_memory(struct radv_device *device, const VkSparseBufferM
 
       if (bind->pBinds[i].memory != VK_NULL_HANDLE)
          cur_mem = radv_device_memory_from_handle(bind->pBinds[i].memory);
+      radv_xclipse_swap_pin(device, cur_mem);
       if (i && mem == cur_mem) {
          if (mem) {
             if (bind->pBinds[i].resourceOffset == resourceOffset + size &&
@@ -110,6 +111,7 @@ radv_sparse_image_opaque_bind_memory(struct radv_device *device, const VkSparseI
 
       if (bind->pBinds[i].memory != VK_NULL_HANDLE)
          mem = radv_device_memory_from_handle(bind->pBinds[i].memory);
+      radv_xclipse_swap_pin(device, mem);
 
       result = radv_bo_virtual_bind(device, &image->vk.base, image->bindings[0].bo, bind->pBinds[i].resourceOffset,
                                     bind->pBinds[i].size, mem ? mem->bo : NULL, bind->pBinds[i].memoryOffset);
@@ -152,6 +154,7 @@ radv_sparse_image_bind_memory(struct radv_device *device, const VkSparseImageMem
 
       if (bind->pBinds[i].memory != VK_NULL_HANDLE)
          mem = radv_device_memory_from_handle(bind->pBinds[i].memory);
+      radv_xclipse_swap_pin(device, mem);
 
       if (pdev->info.gfx_level >= GFX9) {
          offset = surface->u.gfx9.surf_slice_size * layer + surface->u.gfx9.prt_level_offset[level];
@@ -799,6 +802,15 @@ radv_emit_compute(struct radv_device *device, struct radv_cmd_stream *cs, bool i
             .compute_dispatch_interleave = 64,
          },
    };
+
+   /* The border colour palette is one register for every process on the compute ring: let the dispatches
+    * of the previous submission finish before pointing it elsewhere, as the vendor driver does. */
+   if (is_compute_queue && pdev->info.xclipse_model != AC_XCLIPSE_NONE &&
+       device->compiler_info.key.enable_custom_border_on_compute_queue) {
+      radeon_begin(cs);
+      radeon_event_write(V_028A90_CS_PARTIAL_FLUSH);
+      radeon_end();
+   }
 
    RADV_LOGI("[QUEUE] Emitting COMPUTE preamble border_color_va=0x%llx is_compute_queue=%d",
              (unsigned long long)border_color_va, is_compute_queue);

@@ -605,6 +605,6 @@ radv_xclipse_convert_mesh_tasks(struct radv_cmd_buffer *cmd_buffer, uint64_t src
 
    radv_meta_end(cmd_buffer);
 
-   /* The CP reads the result. */
-   cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CS | AC_BARRIER_INV_VMEM | AC_BARRIER_WB_L2 | AC_BARRIER_PFP_SYNC_ME;
+   /* The CP reads the result through L2. A write-back would drain the graphics pipe. */
+   cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CS | AC_BARRIER_INV_VMEM | AC_BARRIER_PFP_SYNC_ME;
 }

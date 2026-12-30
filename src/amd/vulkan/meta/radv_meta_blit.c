@@ -542,8 +542,14 @@ radv_CmdBlitImage2(VkCommandBuffer commandBuffer, const VkBlitImageInfo2 *pBlitI
    radv_meta_begin(cmd_buffer);
 
    for (unsigned r = 0; r < pBlitImageInfo->regionCount; r++) {
-      blit_image(cmd_buffer, src_image, pBlitImageInfo->srcImageLayout, dst_image, pBlitImageInfo->dstImageLayout,
-                 &pBlitImageInfo->pRegions[r], pBlitImageInfo->filter);
+      VkImageBlit2 region = pBlitImageInfo->pRegions[r];
+
+      /* A region can have both depth and stencil. The pipelines write one of them. */
+      u_foreach_bit (b, pBlitImageInfo->pRegions[r].srcSubresource.aspectMask) {
+         region.srcSubresource.aspectMask = region.dstSubresource.aspectMask = BITFIELD_BIT(b);
+         blit_image(cmd_buffer, src_image, pBlitImageInfo->srcImageLayout, dst_image, pBlitImageInfo->dstImageLayout,
+                    &region, pBlitImageInfo->filter);
+      }
    }
 
    radv_meta_end(cmd_buffer);

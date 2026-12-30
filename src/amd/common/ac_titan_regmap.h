@@ -338,7 +338,6 @@ ac_titan_ctx_dw(uint32_t dw)
     * No evidence (always zero): DB_DEPTH_VIEW 0x002, DB_STENCIL_CLEAR 0x00a, DB_DEPTH_CLEAR 0x00b.
     *
     * Suppressed at their emission sites (see ac_titan_db_active), as they hit live registers:
-    *   R_028064_DB_VRS_OVERRIDE_CNTL -> 0x019 (TITAN's DB_RENDER_CONTROL)
     *   R_028038_DB_DFSM_CONTROL      -> 0x00e (TITAN's DB_HTILE_DATA_BASE)
     *   the 5-register R_028068_DB_Z_READ_BASE_HI run -> 0x01a..0x01e */
    switch (dw) {

@@ -13,6 +13,9 @@
 
 struct radv_compiler_info;
 
+/* Node pointer of the root node of every acceleration structure. */
+uint32_t radv_bvh_root_node(const struct radv_compiler_info *compiler_info);
+
 bool radv_use_bvh_stack_rtn(const struct radv_compiler_info *compiler_info);
 
 nir_def *radv_build_bvh_stack_rtn_addr(nir_builder *b, nir_def *stack_idx,
@@ -103,8 +106,13 @@ struct radv_ray_traversal_vars {
 
    nir_deref_instr *current_node;
 
+   /* The other node of the current iteration, or RADV_BVH_INVALID_NODE. Only used with HP64 nodes and the
+    * hardware stack. */
+   nir_deref_instr *second_node;
+
    /* The node visited in the previous iteration. This is used in backtracking to jump to its parent
-    * and then find the child after the previously visited node.
+    * and then find the child after the previously visited node. With the software stack, this is the
+    * node to backtrack from, see radv_build_ray_traversal().
     */
    nir_deref_instr *previous_node;
 

@@ -27,6 +27,7 @@ radv_free_memory(struct radv_device *device, const VkAllocationCallbacks *pAlloc
       return;
 
    if (mem->bo) {
+      radv_xclipse_swap_unregister(device, mem);
       radv_va_validation_update_page(device, radv_buffer_get_va(mem->bo), mem->alloc_size, false);
 
       if (device->overallocation_disallowed) {
@@ -201,8 +202,17 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
          mtx_unlock(&device->overallocation_mutex);
       }
 
+      /* Swapping out needs a CPU mapping. Without VRAM the flag means nothing else to the kernel. */
+      const bool can_swap = device->xclipse_swap && !is_internal && !wsi_info && !mem->vk.export_handle_types &&
+                            !(flags & RADEON_FLAG_ENCRYPTED);
+      if (can_swap)
+         flags &= ~RADEON_FLAG_NO_CPU_ACCESS;
+
       result = radv_bo_create(device, &mem->vk.base, alloc_size, pdev->info.max_alignment, domain, flags, priority,
                               replay_address, is_internal, &mem->bo);
+      if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && radv_xclipse_swap_drain(device))
+         result = radv_bo_create(device, &mem->vk.base, alloc_size, pdev->info.max_alignment, domain, flags, priority,
+                                 replay_address, is_internal, &mem->bo);
 
       if (result != VK_SUCCESS) {
          if (device->overallocation_disallowed) {
@@ -244,6 +254,8 @@ radv_alloc_memory(struct radv_device *device, const VkMemoryAllocateInfo *pAlloc
 
       mem->heap_index = heap_index;
       mem->alloc_size = alloc_size;
+      if (can_swap)
+         radv_xclipse_swap_register(device, mem);
 
       radv_va_validation_update_page(device, radv_buffer_get_va(mem->bo), alloc_size, true);
    }
@@ -323,6 +335,8 @@ radv_MapMemory2(VkDevice _device, const VkMemoryMapInfo *pMemoryMapInfo, void **
       }
    }
 
+   radv_xclipse_swap_set_mapped(device, mem, true);
+
    if (mem->vk.host_ptr)
       *ppData = mem->vk.host_ptr;
    else
@@ -334,6 +348,7 @@ radv_MapMemory2(VkDevice _device, const VkMemoryMapInfo *pMemoryMapInfo, void **
       return VK_SUCCESS;
    }
 
+   radv_xclipse_swap_set_mapped(device, mem, false);
    return vk_error(device, VK_ERROR_MEMORY_MAP_FAILED);
 }
 
@@ -347,6 +362,7 @@ radv_UnmapMemory2(VkDevice _device, const VkMemoryUnmapInfo *pMemoryUnmapInfo)
    if (mem->vk.host_ptr == NULL)
       device->ws->buffer_unmap(device->ws, mem->bo, (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT) &&
                                                 device->vk.enabled_features.memoryUnmapReserve);
+   radv_xclipse_swap_set_mapped(device, mem, false);
 
    return VK_SUCCESS;
 }

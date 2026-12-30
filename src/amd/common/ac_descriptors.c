@@ -165,7 +165,9 @@ ac_build_sampler_descriptor(const enum amd_gfx_level gfx_level, const struct ac_
                  S_008F38_ANISO_OVERRIDE_GFX8(gfx_level >= GFX8 && !state->aniso_single_level);
    }
 
-   if (gfx_level >= GFX11) {
+   /* Xclipse samplers are GFX11 ones: with the pointer in the GFX10 bits every custom border color
+    * reads entry 0 of the palette. */
+   if (gfx_level >= GFX11 || state->xclipse_aniso) {
       desc[3] |= S_008F3C_BORDER_COLOR_PTR_GFX11(state->border_color_ptr);
    } else {
       desc[3] |= S_008F3C_BORDER_COLOR_PTR_GFX6(state->border_color_ptr);

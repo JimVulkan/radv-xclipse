@@ -33,6 +33,7 @@
 
 struct undef_options {
    bool disallow_undef_to_nan;
+   bool has_undef;
 };
 
 /**
@@ -283,6 +284,11 @@ replace_ssa_undef(nir_builder *b, nir_instr *instr, void *data)
 static bool
 opt_undef_uses(nir_builder *b, nir_instr *instr, void *data)
 {
+   struct undef_options *options = data;
+
+   /* opt_undef_vecN() only creates new ones if it finds one. */
+   options->has_undef |= instr->type == nir_instr_type_undef;
+
    if (instr->type == nir_instr_type_alu) {
       nir_alu_instr *alu = nir_instr_as_alu(instr);
       return opt_undef_csel(b, alu) ||
@@ -336,6 +342,9 @@ nir_opt_undef(nir_shader *shader)
                                                 opt_undef_uses,
                                                 nir_metadata_control_flow,
                                                 &options);
+   if (!options.has_undef)
+      return progress;
+
    progress |= nir_shader_instructions_pass(shader,
                                             replace_ssa_undef,
                                             nir_metadata_control_flow,

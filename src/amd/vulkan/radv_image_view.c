@@ -746,7 +746,11 @@ radv_image_view_init(struct radv_image_view *iview, struct radv_device *device,
       }
    }
 
-   iview->support_fast_clear = radv_image_view_can_fast_clear(device, iview);
+   const enum radv_image_view_descriptors descriptor =
+      extra_create_info ? extra_create_info->descriptors : RADV_IMAGE_VIEW_ALL_DESCRIPTORS;
+
+   if (descriptor == RADV_IMAGE_VIEW_ALL_DESCRIPTORS)
+      iview->support_fast_clear = radv_image_view_can_fast_clear(device, iview);
    iview->disable_dcc_mrt = extra_create_info ? extra_create_info->disable_dcc_mrt : false;
    iview->disable_tc_compat_cmask_mrt = extra_create_info ? extra_create_info->disable_tc_compat_cmask_mrt : false;
 
@@ -766,11 +770,17 @@ radv_image_view_init(struct radv_image_view *iview, struct radv_device *device,
 
    for (unsigned i = 0; i < plane_count; ++i) {
       VkFormat format = vk_format_get_plane_format(iview->vk.view_format, i);
-      radv_image_view_make_descriptor(iview, device, format, &components, false, disable_compression,
-                                      enable_compression, iview->plane_id + i, i, NULL);
-      radv_image_view_make_descriptor(iview, device, format, &components, true, disable_compression,
-                                      enable_compression, iview->plane_id + i, i, sliced_3d);
+      if (descriptor != RADV_IMAGE_VIEW_STORAGE_DESCRIPTOR)
+         radv_image_view_make_descriptor(iview, device, format, &components, false, disable_compression,
+                                         enable_compression, iview->plane_id + i, i, NULL);
+      if (descriptor != RADV_IMAGE_VIEW_SAMPLED_DESCRIPTOR)
+         radv_image_view_make_descriptor(iview, device, format, &components, true, disable_compression,
+                                         enable_compression, iview->plane_id + i, i, sliced_3d);
    }
+
+   /* The view only lives until its descriptor is written: nothing renders to it. */
+   if (descriptor != RADV_IMAGE_VIEW_ALL_DESCRIPTORS)
+      return;
 
    if (iview->vk.usage & VK_IMAGE_USAGE_2_COLOR_ATTACHMENT_BIT_KHR)
       radv_initialise_color_surface(device, &iview->color_desc, iview);

@@ -888,6 +888,16 @@ try_lower_heaps_deref_access(nir_builder *b, nir_intrinsic_instr *intrin,
    case VK_DESCRIPTOR_MAPPING_SOURCE_INDIRECT_ADDRESS_EXT:
    case VK_DESCRIPTOR_MAPPING_SOURCE_SHADER_RECORD_DATA_EXT:
    case VK_DESCRIPTOR_MAPPING_SOURCE_SHADER_RECORD_ADDRESS_EXT: {
+      if (intrin->intrinsic == nir_intrinsic_deref_buffer_array_length) {
+         /* A bare address has no size. The element check of OpRawAccessChainNV
+          * asks for one anyway, so give it a size that everything fits in.
+          */
+         b->cursor = nir_before_instr(&intrin->instr);
+         nir_def_replace(&intrin->def,
+                         nir_imm_intN_t(b, UINT32_MAX, intrin->def.bit_size));
+         return true;
+      }
+
       b->cursor = nir_before_instr(&desc_load->instr);
 
       nir_def *addr =
@@ -1081,6 +1091,7 @@ lower_heaps_intrin(nir_builder *b, nir_intrinsic_instr *intrin,
    case nir_intrinsic_deref_atomic:
    case nir_intrinsic_deref_atomic_swap:
    case nir_intrinsic_deref_buffer_address:
+   case nir_intrinsic_deref_buffer_array_length:
       return try_lower_heaps_deref_access(b, intrin, ctx);
 
    case nir_intrinsic_load_buffer_ptr_deref:

@@ -92,6 +92,7 @@ struct radv_shader_info {
    struct radv_vs_output_info outinfo;
 
    uint8_t wave_size;
+   uint8_t max_waves; /* Limit of waves per SIMD, 0 for none. */
    uint8_t ngg_lds_scratch_size;
    mesa_shader_stage stage : 8;
    mesa_shader_stage next_stage : 8;
@@ -314,6 +315,7 @@ struct radv_shader_regs {
          uint32_t spi_ps_in_control;
          uint32_t spi_shader_z_format;
          uint32_t spi_gs_out_config_ps;
+         uint32_t spi_shader_pgm_rsrc3_ps; /* Xclipse 950 */
          uint32_t spi_shader_pgm_rsrc4_ps;
          uint32_t pa_sc_hisz_control;
       } ps;

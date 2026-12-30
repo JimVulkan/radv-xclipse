@@ -72,7 +72,14 @@ struct radv_image_view {
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(radv_image_view, vk.base, VkImageView, VK_OBJECT_TYPE_IMAGE_VIEW);
 
+enum radv_image_view_descriptors {
+   RADV_IMAGE_VIEW_ALL_DESCRIPTORS = 0,
+   RADV_IMAGE_VIEW_SAMPLED_DESCRIPTOR,
+   RADV_IMAGE_VIEW_STORAGE_DESCRIPTOR,
+};
+
 struct radv_image_view_extra_create_info {
+   enum radv_image_view_descriptors descriptors; /**< Which descriptors to fill in. */
    bool disable_compression;
    bool enable_compression;
    bool disable_dcc_mrt;

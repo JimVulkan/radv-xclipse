@@ -83,6 +83,8 @@ struct UpwardsCursor {
 
 struct MoveState {
    RegisterDemand max_registers;
+   /* Limit around VMEM loads: forming a clause may use the registers max_registers keeps free. */
+   RegisterDemand max_vmem_registers;
 
    Block* block;
    Instruction* current;
@@ -113,7 +115,7 @@ struct MoveState {
 
    /* for moving instructions before the current instruction to after it */
    DownwardsCursor downwards_init(int current_idx, bool improved_rar);
-   MoveResult downwards_check_deps(Instruction* instr, Temp* rar_dep = NULL);
+   MoveResult downwards_check_deps(Instruction* instr, small_vec<Temp, 4>* rar_deps = NULL);
    MoveResult downwards_move(DownwardsCursor&);
    MoveResult downwards_move_clause(DownwardsCursor&);
    void downwards_skip(DownwardsCursor&);
@@ -204,7 +206,7 @@ MoveState::downwards_init(int current_idx, bool improved_rar_)
 }
 
 MoveResult
-MoveState::downwards_check_deps(Instruction* instr, Temp* rar_dep)
+MoveState::downwards_check_deps(Instruction* instr, small_vec<Temp, 4>* rar_deps)
 {
    for (const Definition& def : instr->definitions) {
       if (def.isTemp() && depends_on[def.tempId()])
@@ -219,11 +221,12 @@ MoveState::downwards_check_deps(Instruction* instr, Temp* rar_dep)
          return move_fail_rar;
 
       if (improved_rar && has_rar_dependency(op.tempId())) {
-         /* We allow for exactly one read-after-read dependency. */
-         if (rar_dep && (*rar_dep == Temp() || *rar_dep == op.getTemp()))
-            *rar_dep = op.getTemp();
-         else
+         /* Only clause moves can extend the live range of read-after-read dependencies. */
+         if (!rar_deps)
             return move_fail_rar;
+
+         if (std::find(rar_deps->begin(), rar_deps->end(), op.getTemp()) == rar_deps->end())
+            rar_deps->push_back(op.getTemp());
       }
    }
 
@@ -307,11 +310,11 @@ MoveState::downwards_move_clause(DownwardsCursor& cursor)
 
    /* Check if one of candidates' operands is killed by depending instruction. */
    RegisterDemand max_clause_demand;
-   Temp rar_dep = Temp();
+   small_vec<Temp, 4> rar_deps;
    while (should_form_clause(block->instructions[clause_begin_idx].get(), instr)) {
       Instruction* candidate = block->instructions[clause_begin_idx--].get();
 
-      MoveResult res = downwards_check_deps(candidate, &rar_dep);
+      MoveResult res = downwards_check_deps(candidate, &rar_deps);
       if (res != move_success)
          return res;
 
@@ -319,6 +322,11 @@ MoveState::downwards_move_clause(DownwardsCursor& cursor)
    }
    int clause_size = clause_end_idx - clause_begin_idx;
    assert(clause_size > 0);
+
+   /* Temporaries which now stay alive until the moved clause. */
+   RegisterDemand rar_demand;
+   for (Temp rar_dep : rar_deps)
+      rar_demand += rar_dep;
 
    instr = block->instructions[clause_begin_idx].get();
    RegisterDemand clause_begin_demand = instr->register_demand - get_temp_registers(instr);
@@ -330,11 +338,11 @@ MoveState::downwards_move_clause(DownwardsCursor& cursor)
    /* RegisterDemand changes caused by the clause. */
    RegisterDemand clause_diff = clause_end_demand - clause_begin_demand;
    /* RegisterDemand changes caused by the instructions being moved over. */
-   RegisterDemand insert_diff = insert_demand - clause_end_demand + rar_dep;
+   RegisterDemand insert_diff = insert_demand - clause_end_demand + rar_demand;
 
    /* Check the new demand of the instructions being moved over. If we somehow split total_demand
-    * into before and after rar_dep, we could make this more accurate. */
-   if (RegisterDemand(cursor.total_demand - clause_diff + rar_dep).exceeds(max_registers))
+    * into before and after each RAR kill, we could make this more accurate. */
+   if (RegisterDemand(cursor.total_demand - clause_diff + rar_demand).exceeds(max_registers))
       return move_fail_pressure;
 
    /* Check max demand for the moved clause instructions. */
@@ -345,8 +353,7 @@ MoveState::downwards_move_clause(DownwardsCursor& cursor)
     * The changed kill flags also affect the temp register demand, so re-calculate
     * that as well.
     */
-   int rar_index = insert_idx;
-   if (rar_dep != Temp()) {
+   for (Temp rar_dep : rar_deps) {
       for (int i = clause_end_idx; i > clause_begin_idx; i--) {
          /* Subtract the RAR temp from any clause instruction after the kill. */
          instr = block->instructions[i].get();
@@ -368,7 +375,7 @@ MoveState::downwards_move_clause(DownwardsCursor& cursor)
          }
       }
 
-      rar_index = cursor.insert_idx + rar_dependencies[rar_dep.id()];
+      const int rar_index = cursor.insert_idx + rar_dependencies[rar_dep.id()];
       Instruction* rar_instr = block->instructions[rar_index].get();
       rar_instr->register_demand -= get_temp_registers(rar_instr);
       for (Operand& op : rar_instr->operands) {
@@ -376,18 +383,17 @@ MoveState::downwards_move_clause(DownwardsCursor& cursor)
             op.setKill(false);
       }
       rar_instr->register_demand += get_temp_registers(rar_instr) + rar_dep;
+
+      /* Add the RAR temp to instructions after the original kill. */
+      for (int i = rar_index + 1; i <= insert_idx; i++)
+         block->instructions[i]->register_demand += rar_dep;
    }
 
    /* Update register demand. */
    for (int i = clause_begin_idx + 1; i <= clause_end_idx; i++)
       block->instructions[i]->register_demand += insert_diff;
-   for (int i = clause_end_idx + 1; i <= rar_index; i++)
+   for (int i = clause_end_idx + 1; i <= insert_idx; i++)
       block->instructions[i]->register_demand -= clause_diff;
-   for (int i = rar_index + 1; i <= insert_idx; i++) {
-      /* Add the RAR temp to instructions after the original kill. */
-      block->instructions[i]->register_demand -= clause_diff;
-      block->instructions[i]->register_demand += rar_dep;
-   }
 
    /* Move the clause before the memory instruction. */
    move_element(block->instructions.begin(), clause_begin_idx + 1, cursor.insert_idx_clause,
@@ -1424,8 +1430,11 @@ schedule_block(sched_ctx& ctx, Program* program, Block* block)
       }
 
       if (current->isVMEM() || current->isFlatLike()) {
+         const RegisterDemand max_registers = ctx.mv.max_registers;
          ctx.mv.current = current;
+         ctx.mv.max_registers = ctx.mv.max_vmem_registers;
          schedule_VMEM(ctx, block, current, idx);
+         ctx.mv.max_registers = max_registers;
       }
 
       if (current->isSMEM()) {
@@ -1478,6 +1487,7 @@ schedule_program(Program* program)
    assert(target_waves >= program->min_waves);
 
    ctx.mv.max_registers = get_addr_regs_from_waves(program, target_waves);
+   ctx.mv.max_vmem_registers = ctx.mv.max_registers;
    ctx.mv.max_registers.vgpr -= 2;
 
    /* If this is a callee, don't use unneeded preserved VGPRs. */
@@ -1486,6 +1496,7 @@ schedule_program(Program* program)
       RegisterDemand max_clobbered_regs = program->callee_abi.numClobbered(limit);
       ctx.mv.max_registers.vgpr = std::min(ctx.mv.max_registers.vgpr, max_clobbered_regs.vgpr);
       ctx.mv.max_registers.update(demand);
+      ctx.mv.max_vmem_registers = ctx.mv.max_registers;
    }
 
    /* VMEM_MAX_MOVES and such assume pre-GFX10 wave count */
@@ -1508,7 +1519,7 @@ schedule_program(Program* program)
    for (Block& block : program->blocks) {
       new_demand.update(block.register_demand);
    }
-   assert(!new_demand.exceeds(ctx.mv.max_registers) ||
+   assert(!new_demand.exceeds(ctx.mv.max_vmem_registers) ||
           !new_demand.exceeds(program->max_reg_demand));
    update_vgpr_sgpr_demand(program, new_demand);
 

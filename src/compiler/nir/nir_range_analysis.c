@@ -1488,9 +1488,12 @@ mul_clamp(uint32_t a, uint32_t b)
 static unsigned
 search_phi_bcsel(nir_scalar scalar, nir_scalar *buf, unsigned buf_size, struct set *visited)
 {
-   if (_mesa_set_search(visited, scalar.def))
+   /* Components of one vector are different values. */
+   STATIC_ASSERT(NIR_MAX_VEC_COMPONENTS <= 16);
+   const void *key = (void *)(uintptr_t)(((scalar.def->index + 1) << 4) | scalar.comp);
+   if (_mesa_set_search(visited, key))
       return 0;
-   _mesa_set_add(visited, scalar.def);
+   _mesa_set_add(visited, key);
 
    if (nir_def_instr_type(scalar.def) == nir_instr_type_phi) {
       nir_phi_instr *phi = nir_def_as_phi(scalar.def);
@@ -1626,7 +1629,7 @@ get_phi_query(struct analysis_state *state, struct scalar_query q, uint32_t *res
       /* Resolve cycles by inserting safe_value into range_ht. */
       scalar_insert(state->range_ht, get_scalar_key(&q.head), safe_value);
 
-      struct set *visited = _mesa_pointer_set_create(NULL);
+      struct set *visited = _mesa_set_create_u32_keys(NULL);
       nir_scalar *defs = alloca(sizeof(nir_scalar) * 64);
       unsigned def_count = search_phi_bcsel(q.scalar, defs, 64, visited);
       _mesa_set_destroy(visited, NULL);

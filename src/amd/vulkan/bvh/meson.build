@@ -38,6 +38,14 @@ bvh_shaders = [
     'leaf.comp',
     'radv_leaf',
   ],
+  [
+    'leaf_hp64.comp',
+    'radv_leaf_hp64',
+  ],
+  [
+    'leaf_hp64_wide.comp',
+    'radv_leaf_hp64_wide',
+  ],
 ]
 
 bvh_include_dir = dir_source_root + '/src/amd/vulkan/bvh'
@@ -46,6 +54,9 @@ vk_bvh_include_dir = dir_source_root + '/src/vulkan/runtime/bvh'
 bvh_includes = files(
   'bvh_helpers.h',
   'bvh_defines.h',
+  'bvh_hp64.h',
+  'leaf_hp64.h',
+  'instance_bounds.h',
   'encode.h',
   'update.h',
   vk_bvh_include_dir + '/vk_bvh_helpers.h',

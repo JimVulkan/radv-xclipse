@@ -46,6 +46,9 @@ typedef enum {
    nir_lower_iadd3_64 = (1 << 25),
    nir_lower_bitfield_reverse64 = (1 << 26),
    nir_lower_bitfield_extract64 = (1 << 27),
+   /** With nir_lower_divmod64: divide with a 32-bit float reciprocal, not bit by bit.
+    * nir_op_frcp has to be within 1 ulp. */
+   nir_lower_divmod64_fp32 = (1 << 28),
 } nir_lower_int64_options;
 
 typedef enum {
